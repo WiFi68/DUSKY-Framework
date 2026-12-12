@@ -2,7 +2,7 @@
 
 **A modular, reusable framework for Roblox experiences.**
 
-> **Work in progress:** This repository contains a source snapshot exported from the Roblox Studio project. It is not yet a packaged or release-ready installation.
+> **Public Alpha:** DUSKY is open for testing, experimentation, and community feedback. Expect unfinished areas, changing APIs, and breaking changes as the framework develops.
 
 DUSKY is designed to provide reusable systems that developers can adapt to different Roblox experiences, without tying the framework to a specific game or genre.
 
@@ -26,7 +26,37 @@ DUSKY is designed to provide reusable systems that developers can adapt to diffe
 | **Notifications** | Client-side toast notifications with animated presentation, typewriter text, overflow handling, queueing, cancellation, and a Studio test panel. |
 | **Framework Core** | Separate client/server bootstraps, a module startup contract, diagnostics, and status reporting. |
 
-The framework configuration currently reports version **1.2.0** in `DuskyConfig`. This is the configuration's version value, not a declaration that this repository snapshot is a stable release.
+The framework configuration currently reports version **1.2.0** in `DuskyConfig`. This is the configuration's internal version value; it does not mean the Public Alpha is a stable release.
+
+## Public Alpha status
+
+This snapshot is being shared early so developers can explore the framework, try the current systems in their own test places, and report issues.
+
+- **Ready to explore:** the systems listed above are present in the published source snapshot.
+- **Still evolving:** module APIs, configuration, and installation guidance may change. Breaking changes are possible.
+- **Not production-certified:** this source has not passed an independent clean-install test in a separate Roblox place.
+- **Packaging is not included:** there is no one-click installer or `.rbxm`/`.rbxmx` model yet.
+
+### Planned modules
+
+The current roadmap includes two major systems that are not part of this snapshot:
+
+- **Dialogue**, built around a standalone DUSKY Text Engine.
+- **Dynamic Time & Weather**, for environment and world-time systems.
+
+These are planned additions, not implemented features. Their absence does not prevent you from exploring the systems already published.
+
+### Feedback and contributions
+
+Found a bug, unexpected behavior, or setup problem? Please [open an issue](../../issues) with:
+
+- A clear description of what happened and what you expected.
+- The Roblox Studio environment and relevant service/module paths.
+- Steps to reproduce the problem, plus any relevant output from the Studio console.
+- A small code snippet or place file only when it is safe and appropriate to share.
+
+Ideas, documentation fixes, and focused pull requests are welcome. Please keep changes scoped and describe how you tested them. Avoid posting private information, account credentials, or assets you do not have permission to share.
+
 
 ## Repository structure
 
