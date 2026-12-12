@@ -19,7 +19,9 @@ function Module.Start(context: any)
 
 	local LocalPlayer = Players.LocalPlayer
 	local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
-	local Config = require(ReplicatedStorage:WaitForChild("Dusky"):WaitForChild("Shared"):WaitForChild("ModernBubbleChatConfig"))
+	local DuskyFolder = ReplicatedStorage:WaitForChild("Dusky")
+	local Shared = DuskyFolder:WaitForChild("Shared")
+	local Config = require(Shared:WaitForChild("ModernBubbleChatConfig"))
 
 	local Appearance = Config.Appearance
 	local Animation = Config.Animation
@@ -31,7 +33,10 @@ function Module.Start(context: any)
 	-- server-side startup error produces a useful message instead of an endless yield.
 	local remoteInstance = ReplicatedStorage:WaitForChild(Config.Server.RemoteName, 15)
 	if not remoteInstance or not remoteInstance:IsA("RemoteEvent") then
-		error(("[ModernBubbleChat] Missing RemoteEvent '%s'. Check ModernBubbleChatServer for startup errors."):format(Config.Server.RemoteName))
+		error(
+			("[ModernBubbleChat] Missing RemoteEvent '%s'. Check ModernBubbleChatServer for startup errors.")
+				:format(Config.Server.RemoteName)
+		)
 	end
 	local Remote = remoteInstance :: RemoteEvent
 
@@ -1127,13 +1132,27 @@ function Module.Start(context: any)
 
 		typingStroke.Color = getAccentColor(player)
 		state.Connections = {
-			player:GetPropertyChangedSignal("Team"):Connect(function() updateIdentityPlate(state) end),
-			player:GetPropertyChangedSignal("TeamColor"):Connect(function() updateIdentityPlate(state) end),
-			player:GetPropertyChangedSignal("DisplayName"):Connect(function() updateIdentityPlate(state) end),
-			player:GetAttributeChangedSignal(Config.Server.AccentAttribute):Connect(function() updateIdentityPlate(state) end),
-			player:GetAttributeChangedSignal(Config.Server.DeviceAttribute):Connect(function() updateIdentityPlate(state) end),
-			player:GetAttributeChangedSignal(Config.Server.RegionAttribute):Connect(function() updateIdentityPlate(state) end),
-			player:GetAttributeChangedSignal(Config.Server.ShowRegionAttribute):Connect(function() updateIdentityPlate(state) end),
+			player:GetPropertyChangedSignal("Team"):Connect(function()
+				updateIdentityPlate(state)
+			end),
+			player:GetPropertyChangedSignal("TeamColor"):Connect(function()
+				updateIdentityPlate(state)
+			end),
+			player:GetPropertyChangedSignal("DisplayName"):Connect(function()
+				updateIdentityPlate(state)
+			end),
+			player:GetAttributeChangedSignal(Config.Server.AccentAttribute):Connect(function()
+				updateIdentityPlate(state)
+			end),
+			player:GetAttributeChangedSignal(Config.Server.DeviceAttribute):Connect(function()
+				updateIdentityPlate(state)
+			end),
+			player:GetAttributeChangedSignal(Config.Server.RegionAttribute):Connect(function()
+				updateIdentityPlate(state)
+			end),
+			player:GetAttributeChangedSignal(Config.Server.ShowRegionAttribute):Connect(function()
+				updateIdentityPlate(state)
+			end),
 			player:GetAttributeChangedSignal(Config.Server.TypingAttribute):Connect(function()
 				setIdentityTyping(state, player:GetAttribute(Config.Server.TypingAttribute) == true)
 			end),
