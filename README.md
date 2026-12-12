@@ -2,133 +2,98 @@
 
 **A modular, reusable framework for Roblox experiences.**
 
-DUSKY is an open-source framework designed to give Roblox developers a collection of flexible systems they can integrate into their own experiences. Its goal is simple: provide reusable building blocks without forcing developers into a particular game genre, structure, or design.
+> **Current status: Work in progress.** This repository now contains a source snapshot from the Roblox Studio project. It is not yet a packaged or release-ready installation.
 
-Whether you're building an exploration game, an action experience, a social hangout, or something entirely different, DUSKY is being developed to adapt to your project.
+DUSKY is intended to provide reusable systems that developers can adapt to different Roblox experiences without tying the framework to one game genre.
 
-> **Project status:** DUSKY is currently a work in progress. The public repository is being prepared ahead of its initial source release. Features and APIs may change as development continues.
+\`\`\`text
+ /\_/\\
+( o.o )
+ > ^ <
+/|   |\\
+(_|   |_)
+ 
+D U S K Y
+\`\`\`
 
----
+## Included in this snapshot
 
-## Contents
+| System | What is in the source |
+|---|---|
+| **Overhead Identity** | Client identity/overhead renderer and server-side authority for metadata and filtered chat presentation. |
+| **Presence** | Sleepy, Spectral, typing, device, and region-related behavior currently lives inside the Overhead Identity modules; it is not a separate module yet. |
+| **Dynamic Footsteps** | Client-side animation-marker-driven 3D footsteps, surface lookup, and configurable sound variants. |
+| **Notifications** | Client-side toast notifications with animated presentation, typewriter text, overflow handling, queueing, cancellation, and a Studio test panel. |
+| **Framework Core** | Separate client/server bootstraps, module startup contract, diagnostics, and status reporting. |
 
-- [Features](#features)
-- [Planned systems](#planned-systems)
-- [Framework design](#framework-design)
-- [Project structure](#project-structure)
-- [Installation](#installation)
-- [Usage](#usage)
-- [Documentation](#documentation)
-- [Roadmap](#roadmap)
-- [Contributing](#contributing)
-- [License](#license)
+The framework configuration in this snapshot reports version **1.2.0**. That is the value in \`DuskyConfig\`; it is not a promise that this repository snapshot is a stable release.
 
-## Features
+## Source layout
 
-The following systems are part of DUSKY's current development scope. Their implementation, configuration options, and public APIs will be documented as the source is released and verified.
+The \`src\` directory mirrors the Roblox service hierarchy in the exported Studio place:
 
-| System | Description | Status |
-|---|---|---|
-| **Overhead Identity** | Customizable player identity and overhead information. | In development |
-| **Presence** | Player presence and activity-related functionality. | In development |
-| **Dynamic Footsteps** | Surface-aware footstep audio synchronized with character animations. | In development |
-| **Notifications** | Configurable animated notifications with presentation and queue management. | In development |
+\`\`\`text
+src/
+├── ReplicatedStorage/
+│   ├── Dusky/
+│   │   ├── ClientModules/
+│   │   │   ├── DuskyFootsteps.lua
+│   │   │   ├── DuskyNotifications.lua
+│   │   │   └── OverheadIdentityClient.lua
+│   │   ├── ServerModules/
+│   │   │   └── OverheadIdentityServer.lua
+│   │   └── Shared/
+│   │       ├── DuskyConfig.lua
+│   │       ├── DuskyCore.lua
+│   │       └── ModernBubbleChatConfig.lua
+│   └── ModernBubbleChatConfig.lua
+├── ServerScriptService/
+│   ├── DuskyServer.lua
+│   └── DuskyServerPrivate/
+│       ├── ServerModules/
+│       │   └── OverheadIdentityServer.lua
+│       └── Shared/
+│           ├── DuskyConfig.lua
+│           ├── DuskyCore.lua
+│           └── ModernBubbleChatConfig.lua
+└── StarterPlayer/
+    └── StarterPlayerScripts/
+        └── DuskyClient.lua
+\`\`\`
 
-## Planned systems
+Important details about the current exported structure:
 
-These systems are part of the current roadmap and are not being presented as released features.
-
-| System | Description | Status |
-|---|---|---|
-| **Dialogue** | A reusable dialogue system for displaying and managing dialogue content. | Planned |
-| **DUSKY Text Engine** | An independent text-animation engine intended to support reusable text effects and animation behaviors. | Planned |
-| **Dynamic Time & Weather** | Configurable environmental time cycles and dynamic weather behavior. | Planned |
-
-The DUSKY Text Engine is intended to be useful beyond dialogue, allowing other DUSKY systems and developer projects to make use of text animation where appropriate.
-
-## Framework design
-
-DUSKY is being designed around a few core principles:
-
-- **Modularity** — systems should be organized into distinct modules.
-- **Reusability** — modules should work across different kinds of Roblox experiences.
-- **Configurability** — developers should be able to adapt behavior and presentation to their projects.
-- **Client/server separation** — client-side and server-side responsibilities should remain in their appropriate execution environments.
-- **Fault isolation** — a failure in one module should be reported clearly and should not unnecessarily prevent unrelated modules from starting.
-- **Centralized diagnostics** — startup states, disabled modules, and errors should be reported consistently.
-- **Clear APIs** — systems should be understandable and straightforward to integrate.
-
-DUSKY is a framework, not a game template. Individual experiences remain responsible for their own gameplay rules and for deciding how to use the systems.
-
-## Project structure
-
-The framework is being organized around separate client and server bootstraps, with shared startup and module-management conventions where appropriate.
-
-The intended architecture includes:
-
-- **Client bootstrap** — initializes client-side framework functionality.
-- **Server bootstrap** — initializes server-side framework functionality.
-- **Module registration** — provides a consistent way to register and manage systems.
-- **Startup management** — coordinates module initialization.
-- **Diagnostics** — centralizes startup reporting and error visibility.
-
-The exact folder layout and public module interfaces will be documented alongside the verified source release. This section will be updated as the architecture becomes available in the repository.
+- \`ReplicatedStorage/Dusky/ServerModules/OverheadIdentityServer.lua\` is a compatibility proxy. The server implementation is under \`ServerScriptService/DuskyServerPrivate/ServerModules\`.
+- \`ModernBubbleChatConfig.lua\` appears in multiple locations in the Studio place. The copies are retained in this snapshot because the current bootstraps and modules refer to those paths.
+- The private and public \`DuskyConfig.lua\` copies differ by one default footstep sound ID. Both are preserved exactly as exported; see [Source snapshot notes](docs/SOURCE_SNAPSHOT.md).
 
 ## Installation
 
-**Installation instructions are coming soon.**
+This repository currently provides source files, not a one-click Roblox Studio package. The paths under \`src\` correspond to Roblox services and instance names; preserve that hierarchy when assembling the project in Studio.
 
-DUSKY's distributable package and installation process are still being prepared. This repository should not yet be treated as a complete, release-ready installation package.
+Do not treat this snapshot as a drop-in \`.rbxm\` or completed installer. Packaging, installation automation, and a verified clean-install guide have not been published yet.
 
-Once an installable release is available, this section will explain:
+## Configuration and integration
 
-1. How to obtain the framework package.
-2. Where its client and server components belong in Roblox Studio.
-3. How to configure and enable modules.
-4. How to verify that startup completed successfully.
+- Module settings are held in \`DuskyConfig.lua\`.
+- Footstep animations need markers named \`Footstep\` (or the configured marker name), with an optional \`Left\` or \`Right\` parameter.
+- Footstep audio IDs are references to Roblox assets. The MIT license on this repository does **not** grant rights to third-party audio assets; verify asset permissions before reusing them.
+- Overhead Identity uses the separate \`ModernBubbleChatConfig\` for its appearance, animation, identity, presence, and server settings.
+- The public game-facing API and installation workflow are still being consolidated. Avoid assuming that an internal module method is already exposed as a stable framework-wide API.
 
-## Usage
+## Known limitations
 
-Public API examples will be added after the corresponding interfaces are finalized and verified.
+- Presence is integrated into Overhead Identity rather than independently loadable.
+- The server migration currently uses a compatibility proxy in ReplicatedStorage to reach the private server implementation.
+- Duplicate configuration copies remain in the exported hierarchy; one pair of \`DuskyConfig\` files has a single differing sound-bank entry.
+- The source snapshot has been exported and inspected, but it has not been independently tested as a clean installation in a separate Roblox place.
+- No \`.rbxm\`, \`.rbxmx\`, Rojo project file, or automated installer is included yet.
 
-For now, examples are intentionally omitted rather than documenting APIs that may change or may not yet be available in the public source.
-
-## Documentation
-
-Documentation will be expanded as systems are released. Planned documentation includes:
-
-- Installation and setup.
-- Framework architecture and lifecycle.
-- Module overviews.
-- Configuration references.
-- Public API references.
-- Integration examples.
-- Troubleshooting and diagnostics.
-
-## Roadmap
-
-The roadmap reflects development direction, not a promise of release dates.
-
-- [ ] Prepare the public repository and project documentation.
-- [ ] Publish the initial verified framework source.
-- [ ] Document the client and server bootstraps.
-- [ ] Document module registration and startup diagnostics.
-- [ ] Complete and document the current systems.
-- [ ] Develop the Dialogue system and DUSKY Text Engine.
-- [ ] Develop Dynamic Time & Weather.
-- [ ] Publish installation and integration examples.
-
-## Contributing
-
-Contributions, suggestions, and bug reports will be welcome as the public source and contribution guidelines become available.
-
-If you want to suggest an idea or report an issue, please use the repository's [Issues](../../issues) page.
-
-Before opening a pull request, check the project documentation and contribution guidelines when they are published. Please avoid submitting changes that depend on undocumented internal behavior.
+See [docs/SOURCE_SNAPSHOT.md](docs/SOURCE_SNAPSHOT.md) for the export details and preserved caveats.
 
 ## License
 
-DUSKY is intended to be distributed under the **MIT License**. See the [`LICENSE`](LICENSE) file in this repository for the exact terms.
+The source code in this repository is provided under the [MIT License](LICENSE). Referenced Roblox assets and third-party resources remain subject to their own terms.
 
 ---
 
