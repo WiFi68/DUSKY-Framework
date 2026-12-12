@@ -12,7 +12,9 @@ function Module.Start(context: any)
 	local TextChatService = game:GetService("TextChatService")
 	local LocalizationService = game:GetService("LocalizationService")
 
-	local Config = require(ReplicatedStorage:WaitForChild("Dusky"):WaitForChild("Shared"):WaitForChild("ModernBubbleChatConfig"))
+	local DuskyFolder = ReplicatedStorage:WaitForChild("Dusky")
+	local Shared = DuskyFolder:WaitForChild("Shared")
+	local Config = require(Shared:WaitForChild("ModernBubbleChatConfig"))
 	local ServerConfig = Config.Server
 	local IdentityConfig = Config.Identity
 	local PresenceConfig = Config.Presence
