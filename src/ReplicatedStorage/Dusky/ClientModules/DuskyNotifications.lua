@@ -730,7 +730,8 @@ function DuskyNotifications.Start(context)
         and DuskyNotifications.Config.TextOverflow
         or DEFAULT_CONFIG.TextOverflow
     safeContextLog(
-        "Notifications initialized (MOI-style swing + ellipsis-terminating typewriter renderer; text overflow: "
+        "Notifications initialized (MOI-style swing + "
+            .. "ellipsis-terminating typewriter renderer; text overflow: "
             .. tostring(overflowConfig.Mode or "Ellipsis")
             .. ")."
     )
