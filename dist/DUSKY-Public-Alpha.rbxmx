@@ -4532,7 +4532,7 @@ Config.Server = {
 }
 
 return Config
-</ProtectedString></Properties></Item></Item><Item class="Folder" referent="RBX00000021"><Properties><string name="Name">ServerScriptService</string></Properties><Item class="Script" referent="RBX00000013"><Properties><string name="Name">DuskyServer</string><ProtectedString name="Source">--!strict
+</ProtectedString></Properties></Item></Item><Item class="Folder" referent="RBX00000021"><Properties><string name="Name">ServerScriptService</string></Properties><Item class="Script" referent="RBX00000013"><Properties><bool name="Disabled">true</bool><string name="Name">DuskyServer</string><ProtectedString name="Source">--!strict
 -- DUSKY SERVER BOOTSTRAP
 -- Add server ModuleScripts to ReplicatedStorage/Dusky/ServerModules and list them below.
 
@@ -4581,7 +4581,7 @@ DuskyFolder:SetAttribute("ServerStatus", if report.Failed == 0 then "Started" el
 DuskyFolder:SetAttribute("ServerModulesStarted", report.Started)
 DuskyFolder:SetAttribute("ServerModulesFailed", report.Failed)
 DuskyFolder:SetAttribute("ServerRuntimeErrors", report.RuntimeErrors)
-</ProtectedString><bool name="Disabled">true</bool></Properties></Item><Item class="Folder" referent="RBX00000020"><Properties><string name="Name">DuskyServerPrivate</string></Properties><Item class="Folder" referent="RBX00000015"><Properties><string name="Name">ServerModules</string></Properties><Item class="ModuleScript" referent="RBX00000014"><Properties><string name="Name">OverheadIdentityServer</string><ProtectedString name="Source">--!strict
+</ProtectedString></Properties></Item><Item class="Folder" referent="RBX00000020"><Properties><string name="Name">DuskyServerPrivate</string></Properties><Item class="Folder" referent="RBX00000015"><Properties><string name="Name">ServerModules</string></Properties><Item class="ModuleScript" referent="RBX00000014"><Properties><string name="Name">OverheadIdentityServer</string><ProtectedString name="Source">--!strict
 -- Managed by Dusky. This module is started by the Dusky bootstrap.
 local Module = {}
 
@@ -5633,7 +5633,7 @@ Config.Server = {
 }
 
 return Config
-</ProtectedString></Properties></Item></Item></Item></Item><Item class="Folder" referent="RBX00000023"><Properties><string name="Name">StarterPlayerScripts</string></Properties><Item class="LocalScript" referent="RBX00000022"><Properties><string name="Name">DuskyClient</string><ProtectedString name="Source">--!strict
+</ProtectedString></Properties></Item></Item></Item></Item><Item class="Folder" referent="RBX00000023"><Properties><string name="Name">StarterPlayerScripts</string></Properties><Item class="LocalScript" referent="RBX00000022"><Properties><bool name="Disabled">true</bool><string name="Name">DuskyClient</string><ProtectedString name="Source">--!strict
 -- DUSKY CLIENT BOOTSTRAP
 -- Add client ModuleScripts to ReplicatedStorage/Dusky/ClientModules and list them below.
 
@@ -5697,5 +5697,5 @@ DuskyFolder:SetAttribute("ClientStatus", if report.Failed == 0 then "Started" el
 DuskyFolder:SetAttribute("ClientModulesStarted", report.Started)
 DuskyFolder:SetAttribute("ClientModulesFailed", report.Failed)
 DuskyFolder:SetAttribute("ClientRuntimeErrors", report.RuntimeErrors)
-</ProtectedString><bool name="Disabled">true</bool></Properties></Item></Item></Item>
+</ProtectedString></Properties></Item></Item></Item>
 </roblox>
