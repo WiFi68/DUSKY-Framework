@@ -1,5 +1,13 @@
 # Changelog
 
+## Source formatting cleanup — 2026-12-12
+
+- Cleaned indentation, spacing, and stale comments in both framework configuration copies.
+- Wrapped long statements and notification test text in readable multiline expressions.
+- Formatted the server compatibility proxy for easier inspection.
+- Preserved the exported configuration values and the existing public/private sound-bank difference; no feature changes were intended.
+
+
 ## Initial public source snapshot — 2026-12-12
 
 - Published the current Roblox Studio source export.
