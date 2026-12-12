@@ -1,5 +1,13 @@
 # Changelog
 
+## Public Alpha import package — 2026-12-12
+
+- Added `dist/DUSKY-Public-Alpha.rbxmx`, a manual-import model containing the current 14 source scripts.
+- Kept the server and client bootstrap scripts disabled in the imported model until they are moved into their intended Roblox services.
+- Added `docs/INSTALLATION.md` with staging-folder, service-placement, and bootstrap-enabling instructions.
+- Updated the README to link the import package and explain that Studio import/runtime verification is still pending.
+- No framework source implementation or runtime behavior was changed.
+
 ## Public Alpha announcement — 2026-12-12
 
 - Opened the current DUSKY source snapshot for public testing, experimentation, and community feedback.
