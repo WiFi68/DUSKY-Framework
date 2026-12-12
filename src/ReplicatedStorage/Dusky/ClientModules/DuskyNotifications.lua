@@ -648,11 +648,11 @@ local function createTestPanel()
         {
             Type = "Info",
             Title = "A deliberately very long notification title that should be clipped",
-            Message = table.concat({
-                "This is a deliberately overlong notification message used to verify that DUSKY keeps the notification card at its normal fixed size.",
-                "The subtitle should type only the fitting prefix, type one final ellipsis, and stop immediately.",
-                "It must never keep typing hidden characters after the ellipsis.",
-            }, " "),
+            Message =
+                "This is a deliberately overlong notification message used to verify that "
+                .. "DUSKY keeps the notification card at its normal fixed size. "
+                .. "The subtitle should type only the fitting prefix, type one final ellipsis, and stop immediately. "
+                .. "It must never keep typing hidden characters after the ellipsis.",
         },
     }
 
