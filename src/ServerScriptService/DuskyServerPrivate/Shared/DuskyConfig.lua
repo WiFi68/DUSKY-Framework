@@ -10,9 +10,8 @@ local Config = {
     DebugMode = false,
 
     Branding = {
-        -- Shared by both bootstraps. Keep the art here so it cannot drift.
-       -- Studio only: the in-game F9 console font is not monospace, so a
-       -- compact banner is substituted for live games (see bottom of file).
+        -- Both bootstraps read this shared branding definition.
+        -- Studio displays the ASCII cat; published games use a compact text banner.
         -- DUSKY CAT BANNER v1
         Banner = "\n" .. [=[
     /\_/\
@@ -23,8 +22,6 @@ local Config = {
   
   D U S K Y
 ]=],
-
-
     },
 
     Diagnostics = {
@@ -39,7 +36,8 @@ local Config = {
         OverheadIdentity = true,
         Footsteps = true,
 
-        Notifications = true,    },
+        Notifications = true,
+    },
 
     -- Marker-driven footsteps. Add your own uploaded/licensed audio IDs below.
     -- Leave a surface array empty to fall back to Default (or remain silent).
@@ -89,7 +87,7 @@ local Config = {
 
         -- Paste IDs as numbers or strings such as "rbxassetid://123456789".
         -- Use 3-8 different recordings per surface for a natural, non-repeating result.
-        -- These arrays are intentionally empty: no audio assets were supplied with this project.
+        -- These arrays contain Roblox asset IDs; verify asset permissions before reuse.
         SoundBank = {
             -- Fallback surface (used when a material has no dedicated group)
             Default = {
