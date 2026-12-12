@@ -1,5 +1,9 @@
 -- DUSKY SERVER MODULE PROXY
 -- The implementation is stored in ServerScriptService.
 
-local target = game:GetService("ServerScriptService"):WaitForChild("DuskyServerPrivate"):WaitForChild("ServerModules"):WaitForChild("OverheadIdentityServer")
+local ServerScriptService = game:GetService("ServerScriptService")
+local privateRoot = ServerScriptService:WaitForChild("DuskyServerPrivate")
+local privateModules = privateRoot:WaitForChild("ServerModules")
+
+local target = privateModules:WaitForChild("OverheadIdentityServer")
 return require(target)
