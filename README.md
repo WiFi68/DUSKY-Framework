@@ -7,10 +7,10 @@
 DUSKY is designed to provide reusable systems that developers can adapt to different Roblox experiences, without tying the framework to a specific game or genre.
 
 ```text
-    /\_/\\
+    /\_/\
    ( o.o )
     > ^ <
-   /|   |\\
+   /|   |\
   (_|   |_)
 
   D U S K Y
