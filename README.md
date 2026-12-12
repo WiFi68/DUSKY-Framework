@@ -48,14 +48,14 @@ These are planned additions, not implemented features. Their absence does not pr
 
 ### Feedback and contributions
 
-Found a bug, unexpected behavior, or setup problem? Please [open an issue](../../issues) with:
+Found a bug, unexpected behavior, or setup problem? Please [open an issue](https://github.com/WiFi68/DUSKY-Framework/issues) with:
 
 - A clear description of what happened and what you expected.
 - The Roblox Studio environment and relevant service/module paths.
 - Steps to reproduce the problem, plus any relevant output from the Studio console.
 - A small code snippet or place file only when it is safe and appropriate to share.
 
-Ideas, documentation fixes, and focused pull requests are welcome. Please keep changes scoped and describe how you tested them. Avoid posting private information, account credentials, or assets you do not have permission to share.
+Ideas, documentation fixes, and focused pull requests are welcome. Please keep changes scoped and describe how you tested them. Avoid posting private information, account credentials, or assets you do not have permission to share. See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution guidelines.
 
 
 ## Repository structure
