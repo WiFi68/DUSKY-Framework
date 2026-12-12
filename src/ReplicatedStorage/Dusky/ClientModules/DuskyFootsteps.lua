@@ -99,7 +99,11 @@ function Module.Start(context: any)
     end
 
     if validSoundCount == 0 then
-        context:Warn("Footsteps module is installed, but SoundBank has no audio IDs yet. Add licensed/uploaded IDs under DuskyConfig.Footsteps.SoundBank, then restart the playtest.")
+        context:Warn(
+            "Footsteps module is installed, but SoundBank has no audio IDs yet. "
+                .. "Add licensed/uploaded IDs under DuskyConfig.Footsteps.SoundBank, "
+                .. "then restart the playtest."
+        )
         return
     end
 
@@ -464,15 +468,29 @@ function Module.Start(context: any)
         local connections = {}
         playerConnections[player] = connections
 
-        table.insert(connections, context:Connect(player.CharacterAdded, "CharacterAdded_" .. player.Name, function(character: Model)
-            context:Spawn("AttachCharacter_" .. player.Name, function()
-                attachCharacter(player, character)
-            end)
-        end))
+        table.insert(
+            connections,
+            context:Connect(
+                player.CharacterAdded,
+                "CharacterAdded_" .. player.Name,
+                function(character: Model)
+                    context:Spawn("AttachCharacter_" .. player.Name, function()
+                        attachCharacter(player, character)
+                    end)
+                end
+            )
+        )
 
-        table.insert(connections, context:Connect(player.CharacterRemoving, "CharacterRemoving_" .. player.Name, function()
-            cleanupCharacter(player)
-        end))
+        table.insert(
+            connections,
+            context:Connect(
+                player.CharacterRemoving,
+                "CharacterRemoving_" .. player.Name,
+                function()
+                    cleanupCharacter(player)
+                end
+            )
+        )
 
         local existingCharacter = player.Character
         if existingCharacter then
@@ -498,7 +516,12 @@ function Module.Start(context: any)
         playerConnections[player] = nil
     end)
 
-    context:Log(("Marker-driven footsteps initialized. Markers='%s', sound variants configured=%d."):format(table.concat(markerNames, "/"), validSoundCount))
+    context:Log(
+        ("Marker-driven footsteps initialized. Markers='%s', sound variants configured=%d."):format(
+            table.concat(markerNames, "/"),
+            validSoundCount
+        )
+    )
 end
 
 return Module
