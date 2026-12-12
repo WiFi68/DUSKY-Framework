@@ -35,7 +35,7 @@ This snapshot is being shared early so developers can explore the framework, try
 - **Ready to explore:** the systems listed above are present in the published source snapshot.
 - **Still evolving:** module APIs, configuration, and installation guidance may change. Breaking changes are possible.
 - **Not production-certified:** this source has not passed an independent clean-install test in a separate Roblox place.
-- **Packaging is not included:** there is no one-click installer or `.rbxm`/`.rbxmx` model yet.
+- **Manual import is available:** [`dist/DUSKY-Public-Alpha.rbxmx`](dist/DUSKY-Public-Alpha.rbxmx) packages the current 14 source scripts. It is not a one-click installer; see the [installation guide](docs/INSTALLATION.md).
 
 ### Planned modules
 
@@ -99,11 +99,11 @@ src/
 
 ## Installation
 
-This repository currently provides source files, not a one-click Roblox Studio package.
+You can install the current snapshot either by assembling the source tree manually or by importing the [DUSKY Public Alpha model](dist/DUSKY-Public-Alpha.rbxmx) into Roblox Studio.
 
-The paths under `src/` correspond to Roblox services and instance names. Preserve that hierarchy when assembling the project in Studio.
+The model is a **manual-import package**. Insert it into Workspace, move the contents of its `ReplicatedStorage`, `ServerScriptService`, and `StarterPlayerScripts` staging folders into the matching real services, then enable the two bootstrap scripts. They are disabled in the package so they cannot start from the temporary staging hierarchy.
 
-> **Important:** This is not a drop-in `.rbxm` package or a completed installer. Packaging, installation automation, and a verified clean-install guide have not been published yet.
+> **Important:** This is not a one-click installer. The model has been generated from the published source and has not yet been opened and tested in Roblox Studio. Follow the [step-by-step installation guide](docs/INSTALLATION.md), back up your place, and test in a separate development place first.
 
 ## Configuration and integration
 
@@ -119,9 +119,9 @@ The paths under `src/` correspond to Roblox services and instance names. Preserv
 - The server migration currently uses a compatibility proxy in `ReplicatedStorage` to reach the private server implementation.
 - Duplicate configuration copies remain in the exported hierarchy. One public/private pair of `DuskyConfig` files has a single differing sound-bank entry.
 - The source snapshot has been exported and inspected, but it has not been independently tested as a clean installation in a separate Roblox place.
-- No `.rbxm`, `.rbxmx`, Rojo project file, or automated installer is included yet.
+- The `.rbxmx` package has not yet been opened and verified in Roblox Studio. No one-click installer or Rojo project file is included.
 
-For more detail about the export and the caveats preserved in it, see [docs/SOURCE_SNAPSHOT.md](docs/SOURCE_SNAPSHOT.md).
+For setup, see [docs/INSTALLATION.md](docs/INSTALLATION.md). For export details and preserved caveats, see [docs/SOURCE_SNAPSHOT.md](docs/SOURCE_SNAPSHOT.md).
 
 ## License
 
