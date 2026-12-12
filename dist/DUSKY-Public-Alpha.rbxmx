@@ -1,0 +1,5701 @@
+<?xml version="1.0" encoding="utf-8"?>
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
+  <Meta name="ExplicitAutoJoints">true</Meta>
+  <External>null</External>
+  <External>nil</External>
+  <Item class="Model" referent="RBX00000024"><Properties><string name="Name">DUSKY_Public_Alpha_Import</string></Properties><Item class="Folder" referent="RBX00000012"><Properties><string name="Name">ReplicatedStorage</string></Properties><Item class="Folder" referent="RBX00000010"><Properties><string name="Name">Dusky</string></Properties><Item class="Folder" referent="RBX00000003"><Properties><string name="Name">ClientModules</string></Properties><Item class="ModuleScript" referent="RBX00000000"><Properties><string name="Name">DuskyFootsteps</string><ProtectedString name="Source">--!strict
+-- DUSKY FOOTSTEPS
+-- Client-side, marker-driven 3D footsteps for every replicated player character.
+-- Add an animation event named "Footstep" with parameter "Left" or "Right".
+
+local Module = {}
+
+function Module.Start(context: any)
+    local Players = game:GetService("Players")
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local Workspace = game:GetService("Workspace")
+    local Debris = game:GetService("Debris")
+
+    local duskyFolder = ReplicatedStorage:WaitForChild("Dusky")
+    local shared = duskyFolder:WaitForChild("Shared")
+    local frameworkConfig = require(shared:WaitForChild("DuskyConfig"))
+    local config = frameworkConfig.Footsteps or {}
+
+    if config.Enabled == false then
+        context:Log("Footsteps are disabled in configuration.")
+        return
+    end
+
+    -- Listen to common case variants of the marker name, since animation authors
+    -- publish markers as both "Footstep" and "footstep" and marker signals are case-sensitive.
+    local markerNames = { config.MarkerName or "Footstep" }
+    local function addMarkerName(name: string)
+        for _, existing in ipairs(markerNames) do
+            if existing == name then
+                return
+            end
+        end
+        table.insert(markerNames, name)
+    end
+    addMarkerName(string.lower(markerNames[1]))
+    addMarkerName(markerNames[1]:sub(1, 1):upper() .. markerNames[1]:sub(2))
+    local soundBank = config.SoundBank or {}
+    local random = Random.new()
+
+    -- Build the material lookup from configuration so game creators can add custom groups.
+    local MATERIAL_TO_SURFACE: {[string]: string} = {}
+    for surfaceName, materialNames in pairs(config.MaterialGroups or {}) do
+        if typeof(materialNames) == "table" then
+            for _, materialName in ipairs(materialNames) do
+                if typeof(materialName) == "string" then
+                    MATERIAL_TO_SURFACE[materialName] = string.lower(tostring(surfaceName))
+                end
+            end
+        end
+    end
+
+    local FOOT_CANDIDATES = {
+        Left = { "LeftFoot", "Left Leg", "LeftLowerLeg" },
+        Right = { "RightFoot", "Right Leg", "RightLowerLeg" },
+    }
+
+    local function normalizeSoundId(value: any): string?
+        if typeof(value) == "number" then
+            if value &lt;= 0 then
+                return nil
+            end
+            return "rbxassetid://" .. tostring(math.floor(value))
+        end
+
+        if typeof(value) ~= "string" then
+            return nil
+        end
+
+        local trimmed = string.gsub(value, "^%s*(.-)%s*$", "%1")
+        if trimmed == "" then
+            return nil
+        end
+
+        if string.match(trimmed, "^%d+$") then
+            return "rbxassetid://" .. trimmed
+        end
+
+        if string.find(trimmed, "REPLACE", 1, true) then
+            return nil
+        end
+
+        return trimmed
+    end
+
+    local validSoundCount = 0
+    local normalizedBank: {[string]: {string}} = {}
+    for surfaceName, entries in pairs(soundBank) do
+        local normalized: {string} = {}
+        if typeof(entries) == "table" then
+            for _, entry in ipairs(entries) do
+                local id = normalizeSoundId(entry)
+                if id then
+                    table.insert(normalized, id)
+                end
+            end
+        end
+        normalizedBank[string.lower(tostring(surfaceName))] = normalized
+        validSoundCount += #normalized
+    end
+
+    if validSoundCount == 0 then
+        context:Warn(
+            "Footsteps module is installed, but SoundBank has no audio IDs yet. "
+                .. "Add licensed/uploaded IDs under DuskyConfig.Footsteps.SoundBank, "
+                .. "then restart the playtest."
+        )
+        return
+    end
+
+    local playerStates: {[Player]: any} = {}
+    local playerConnections: {[Player]: {RBXScriptConnection}} = {}
+
+    local function disconnect(connection: RBXScriptConnection?)
+        if connection and connection.Connected then
+            connection:Disconnect()
+        end
+    end
+
+    local function cleanupTrack(state: any, track: AnimationTrack)
+        local trackData = state.TrackConnections[track]
+        if not trackData then
+            return
+        end
+
+        for _, connection in ipairs(trackData.Markers or {}) do
+            disconnect(connection)
+        end
+        disconnect(trackData.Stopped)
+        state.TrackConnections[track] = nil
+    end
+
+    local function cleanupCharacter(player: Player)
+        local state = playerStates[player]
+        if not state then
+            return
+        end
+
+        state.Destroyed = true
+        disconnect(state.AnimationPlayed)
+
+        local tracksToClean = {}
+        for track in pairs(state.TrackConnections) do
+            table.insert(tracksToClean, track)
+        end
+        for _, track in ipairs(tracksToClean) do
+            cleanupTrack(state, track)
+        end
+
+        for _, sound in ipairs(state.ActiveSounds) do
+            if sound and sound.Parent then
+                sound:Stop()
+                sound:Destroy()
+            end
+        end
+        table.clear(state.ActiveSounds)
+
+        for _, attachment in pairs(state.AudioAttachments) do
+            if attachment and attachment.Parent then
+                attachment:Destroy()
+            end
+        end
+        table.clear(state.AudioAttachments)
+
+        if playerStates[player] == state then
+            playerStates[player] = nil
+        end
+    end
+
+    local function resolveFootSide(state: any, parameter: string?): string
+        local value = string.lower(parameter or "")
+        if string.find(value, "left", 1, true) or value == "l" then
+            state.NextFallbackFoot = "Right"
+            return "Left"
+        end
+        if string.find(value, "right", 1, true) or value == "r" then
+            state.NextFallbackFoot = "Left"
+            return "Right"
+        end
+
+        local side = state.NextFallbackFoot
+        state.NextFallbackFoot = if side == "Left" then "Right" else "Left"
+        return side
+    end
+
+    local function findFootPart(character: Model, side: string): BasePart?
+        for _, partName in ipairs(FOOT_CANDIDATES[side]) do
+            local candidate = character:FindFirstChild(partName)
+            if candidate and candidate:IsA("BasePart") then
+                return candidate
+            end
+        end
+        local root = character:FindFirstChild("HumanoidRootPart")
+        if root and root:IsA("BasePart") then
+            return root
+        end
+        return nil
+    end
+
+    local function getAudioAttachment(state: any, foot: BasePart): Attachment
+        local existing = state.AudioAttachments[foot]
+        if existing and existing.Parent == foot then
+            return existing
+        end
+
+        local attachment = Instance.new("Attachment")
+        attachment.Name = "DuskyFootstepEmitter"
+        attachment.Position = Vector3.zero
+        attachment.Parent = foot
+        state.AudioAttachments[foot] = attachment
+        return attachment
+    end
+
+    local function getSurfaceName(result: RaycastResult): string
+        local hitInstance = result.Instance
+        if hitInstance and hitInstance:IsA("BasePart") then
+            local override = hitInstance:GetAttribute(config.SurfaceAttributeName or "DuskyFootstepSurface")
+            if typeof(override) == "string" and override ~= "" then
+                local normalizedOverride = string.lower(override)
+                if normalizedBank[normalizedOverride] ~= nil then
+                    return normalizedOverride
+                end
+            end
+        end
+
+        return string.lower(MATERIAL_TO_SURFACE[result.Material.Name] or "Default")
+    end
+
+    local function chooseSound(surfaceName: string, state: any): string?
+        local entries = normalizedBank[surfaceName]
+        if not entries or #entries == 0 then
+            entries = normalizedBank.default
+        end
+        if not entries or #entries == 0 then
+            return nil
+        end
+
+        local selectedIndex = random:NextInteger(1, #entries)
+        local lastIndex = state.LastVariant[surfaceName]
+        if #entries &gt; 1 and selectedIndex == lastIndex then
+            selectedIndex = (selectedIndex % #entries) + 1
+        end
+        state.LastVariant[surfaceName] = selectedIndex
+        return entries[selectedIndex]
+    end
+
+    local function isCharacterInValidMovementState(state: any): boolean
+        if state.Destroyed or not state.Humanoid.Parent or state.Humanoid.Health &lt;= 0 then
+            return false
+        end
+
+        local humanoidState = state.Humanoid:GetState()
+        if humanoidState == Enum.HumanoidStateType.Jumping
+            or humanoidState == Enum.HumanoidStateType.Freefall
+            or humanoidState == Enum.HumanoidStateType.Swimming
+            or humanoidState == Enum.HumanoidStateType.Climbing
+            or humanoidState == Enum.HumanoidStateType.Seated
+            or humanoidState == Enum.HumanoidStateType.Dead then
+            return false
+        end
+
+        local root = state.RootPart
+        if not root or not root.Parent then
+            return false
+        end
+
+        local velocity = root.AssemblyLinearVelocity
+        local horizontalSpeed = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
+        local hasInput = state.Humanoid.MoveDirection.Magnitude &gt; 0.05
+        if horizontalSpeed &lt; (config.MinimumHorizontalSpeed or 1.0) and not hasInput then
+            return false
+        end
+
+        return true
+    end
+
+    local function playFootstep(state: any, parameter: string?)
+        if not isCharacterInValidMovementState(state) then
+            return
+        end
+
+        local now = os.clock()
+        local minimumInterval = config.MinimumStepInterval or 0.09
+        if now - state.LastStepAt &lt; minimumInterval then
+            return
+        end
+
+        local side = resolveFootSide(state, parameter)
+        local foot = findFootPart(state.Character, side)
+        if not foot then
+            return
+        end
+
+        local rayParams = RaycastParams.new()
+        rayParams.FilterType = Enum.RaycastFilterType.Exclude
+        rayParams.FilterDescendantsInstances = { state.Character }
+        rayParams.IgnoreWater = false
+        rayParams.RespectCanCollide = config.RespectCanCollide == true
+
+        local rayOrigin = foot.Position + Vector3.new(0, config.RaycastUpOffset or 0.35, 0)
+        local rayDirection = Vector3.new(0, -(config.RaycastDownDistance or 2.5), 0)
+        local result = Workspace:Raycast(rayOrigin, rayDirection, rayParams)
+        if not result then
+            return
+        end
+
+        if result.Distance &gt; (config.MaximumGroundDistance or 1.65) then
+            return
+        end
+
+        local surfaceName = getSurfaceName(result)
+        local soundId = chooseSound(surfaceName, state)
+        if not soundId then
+            return
+        end
+
+        state.LastStepAt = now
+
+        local audioAttachment = getAudioAttachment(state, foot)
+        local soundConfig = config.Audio or {}
+        local baseVolume = soundConfig.Volume or 0.55
+        local pitchMinimum = soundConfig.PlaybackSpeedMinimum or 0.96
+        local pitchMaximum = soundConfig.PlaybackSpeedMaximum or 1.04
+        local volumeVariation = soundConfig.VolumeVariation or 0.08
+        local speedVariation = soundConfig.SpeedVolumeMultiplier or 0.28
+
+        local velocity = state.RootPart.AssemblyLinearVelocity
+        local horizontalSpeed = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
+        local referenceSpeed = math.max(state.Humanoid.WalkSpeed, 8)
+        local speedScale = math.clamp(0.75 + (horizontalSpeed / referenceSpeed) * speedVariation, 0.65, 1.3)
+        local variedVolume = baseVolume * speedScale * random:NextNumber(1 - volumeVariation, 1 + volumeVariation)
+
+        local sound = Instance.new("Sound")
+        sound.Name = "DuskyFootstep_" .. surfaceName
+        sound.SoundId = soundId
+        sound.Volume = math.clamp(variedVolume, 0, 2)
+        sound.PlaybackSpeed = random:NextNumber(pitchMinimum, pitchMaximum)
+        sound.RollOffMode = Enum.RollOffMode.InverseTapered
+        sound.RollOffMinDistance = soundConfig.RollOffMinDistance or 4
+        sound.RollOffMaxDistance = soundConfig.RollOffMaxDistance or 38
+        sound.Parent = audioAttachment
+
+        table.insert(state.ActiveSounds, sound)
+        local maxConcurrent = config.MaximumConcurrentSoundsPerCharacter or 8
+        while #state.ActiveSounds &gt; maxConcurrent do
+            local oldest = table.remove(state.ActiveSounds, 1)
+            if oldest and oldest.Parent then
+                oldest:Stop()
+                oldest:Destroy()
+            end
+        end
+
+        sound.Ended:Connect(function()
+            for index = #state.ActiveSounds, 1, -1 do
+                if state.ActiveSounds[index] == sound then
+                    table.remove(state.ActiveSounds, index)
+                    break
+                end
+            end
+            if sound.Parent then
+                sound:Destroy()
+            end
+        end)
+
+        Debris:AddItem(sound, soundConfig.CleanupAfterSeconds or 8)
+        sound:Play()
+
+        if config.DebugMarkers == true then
+            context:Log(('%s footstep on %s (%s)'):format(state.Player.Name, surfaceName, result.Material.Name))
+        end
+    end
+
+    local function bindTrack(state: any, track: AnimationTrack)
+        if state.Destroyed or state.TrackConnections[track] then
+            return
+        end
+
+        local markerConnections = {}
+        for _, markerName in ipairs(markerNames) do
+            table.insert(markerConnections, context:Connect(
+                track:GetMarkerReachedSignal(markerName),
+                "Marker_" .. markerName,
+                function(parameter: string)
+                    playFootstep(state, parameter)
+                end
+            ))
+        end
+
+        local stoppedConnection = track.Stopped:Connect(function()
+            cleanupTrack(state, track)
+        end)
+
+        state.TrackConnections[track] = {
+            Markers = markerConnections,
+            Stopped = stoppedConnection,
+        }
+    end
+
+    local function attachCharacter(player: Player, character: Model)
+        cleanupCharacter(player)
+
+        local humanoid = character:WaitForChild("Humanoid", config.CharacterWaitTimeout or 10)
+        if not humanoid or not humanoid:IsA("Humanoid") then
+            context:Warn("No Humanoid found for " .. player.Name .. "; footsteps skipped for this character.")
+            return
+        end
+
+        local animator = humanoid:FindFirstChildOfClass("Animator")
+            or humanoid:WaitForChild("Animator", config.CharacterWaitTimeout or 10)
+        if not animator or not animator:IsA("Animator") then
+            context:Warn("No Animator found for " .. player.Name .. "; footsteps require an Animator.")
+            return
+        end
+
+        if player.Character ~= character then
+            return
+        end
+
+        local root = character:FindFirstChild("HumanoidRootPart")
+        if not root or not root:IsA("BasePart") then
+            root = character:WaitForChild("HumanoidRootPart", config.CharacterWaitTimeout or 10)
+        end
+        if not root or not root:IsA("BasePart") then
+            context:Warn("No HumanoidRootPart found for " .. player.Name .. "; footsteps skipped.")
+            return
+        end
+
+        if player.Character ~= character or not character.Parent then
+            return
+        end
+
+        local state = {
+            Player = player,
+            Character = character,
+            Humanoid = humanoid,
+            Animator = animator,
+            RootPart = root,
+            Destroyed = false,
+            LastStepAt = 0,
+            NextFallbackFoot = "Left",
+            TrackConnections = {},
+            AudioAttachments = {},
+            ActiveSounds = {},
+            LastVariant = {},
+        }
+        playerStates[player] = state
+
+        state.AnimationPlayed = context:Connect(
+            animator.AnimationPlayed,
+            "AnimationPlayed_" .. player.Name,
+            function(track: AnimationTrack)
+                bindTrack(state, track)
+            end
+        )
+
+        -- Bind tracks already playing when this character finished initializing.
+        for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+            bindTrack(state, track)
+        end
+    end
+
+    local function watchPlayer(player: Player)
+        if playerConnections[player] then
+            for _, connection in ipairs(playerConnections[player]) do
+                disconnect(connection)
+            end
+        end
+
+        local connections = {}
+        playerConnections[player] = connections
+
+        table.insert(
+            connections,
+            context:Connect(
+                player.CharacterAdded,
+                "CharacterAdded_" .. player.Name,
+                function(character: Model)
+                    context:Spawn("AttachCharacter_" .. player.Name, function()
+                        attachCharacter(player, character)
+                    end)
+                end
+            )
+        )
+
+        table.insert(
+            connections,
+            context:Connect(
+                player.CharacterRemoving,
+                "CharacterRemoving_" .. player.Name,
+                function()
+                    cleanupCharacter(player)
+                end
+            )
+        )
+
+        local existingCharacter = player.Character
+        if existingCharacter then
+            context:Spawn("AttachExistingCharacter_" .. player.Name, function()
+                attachCharacter(player, existingCharacter)
+            end)
+        end
+    end
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        watchPlayer(player)
+    end
+
+    context:Connect(Players.PlayerAdded, "PlayerAdded", watchPlayer)
+    context:Connect(Players.PlayerRemoving, "PlayerRemoving", function(player: Player)
+        cleanupCharacter(player)
+        local connections = playerConnections[player]
+        if connections then
+            for _, connection in ipairs(connections) do
+                disconnect(connection)
+            end
+        end
+        playerConnections[player] = nil
+    end)
+
+    context:Log(
+        ("Marker-driven footsteps initialized. Markers='%s', sound variants configured=%d."):format(
+            table.concat(markerNames, "/"),
+            validSoundCount
+        )
+    )
+end
+
+return Module
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX00000001"><Properties><string name="Name">DuskyNotifications</string><ProtectedString name="Source">--!nonstrict
+-- DUSKY Notifications: MOI-inspired swing + typewriter presentation.
+-- Install as ReplicatedStorage.Dusky.ClientModules.DuskyNotifications
+-- Client-only ModuleScript.
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TextService = game:GetService("TextService")
+
+local LOCAL_PLAYER = Players.LocalPlayer
+local DEFAULT_DURATION = 4.5
+local DEFAULT_CHARACTER_DELAY = 0.018
+local MAX_VISIBLE = 4
+local MAX_QUEUED = 30
+
+-- Public defaults can be edited before Start() for framework-wide customization.
+-- Ellipsis keeps cards fixed-size and stops the typewriter at the last visible character + ellipsis.
+local DEFAULT_CONFIG = {
+    TextOverflow = {
+        Enabled = true,
+        Mode = "Ellipsis", -- "Ellipsis", "Clip" (legacy no-ellipsis), or disabled
+        MessageHeight = 38,
+        Ellipsis = "…",
+    },
+}
+
+local DuskyNotifications = { Config = DEFAULT_CONFIG }
+
+local COLORS = {
+    Background = Color3.fromRGB(26, 25, 32),
+    Surface = Color3.fromRGB(39, 37, 47),
+    Text = Color3.fromRGB(246, 243, 249),
+    Muted = Color3.fromRGB(190, 184, 199),
+    Track = Color3.fromRGB(255, 255, 255),
+}
+
+local TYPE_STYLES = {
+    Info = {
+        Accent = Color3.fromRGB(133, 184, 235),
+        Glyph = "i",
+    },
+    Success = {
+        Accent = Color3.fromRGB(124, 213, 159),
+        Glyph = "✓",
+    },
+    Warning = {
+        Accent = Color3.fromRGB(235, 190, 105),
+        Glyph = "!",
+    },
+    Error = {
+        Accent = Color3.fromRGB(231, 120, 132),
+        Glyph = "×",
+    },
+}
+
+local started = false
+local startContext = nil
+local screenGui = nil
+local toastRoot = nil
+local testPanelGui = nil
+local viewportConnection = nil
+local inputConnection = nil
+
+local queue = {}
+local live = {}
+local visibleCount = 0
+local nextId = 0
+local draining = false
+
+local function safeContextLog(message)
+    if startContext and type(startContext.Log) == "function" then
+        local ok = pcall(function()
+            startContext:Log(message)
+        end)
+        if ok then
+            return
+        end
+    end
+    print("[DUSKY][CLIENT][NOTIFICATIONS] " .. tostring(message))
+end
+
+local function getStyle(notificationType)
+    local normalized = string.lower(tostring(notificationType or "Info"))
+    for key, style in pairs(TYPE_STYLES) do
+        if string.lower(key) == normalized then
+            return key, style
+        end
+    end
+    return "Info", TYPE_STYLES.Info
+end
+
+local function make(className, properties, parent)
+    local object = Instance.new(className)
+    for property, value in pairs(properties or {}) do
+        object[property] = value
+    end
+    object.Parent = parent
+    return object
+end
+
+local function splitUtf8(text)
+    local characters = {}
+    local ok = pcall(function()
+        local bytePosition = 1
+        while bytePosition &lt;= #text do
+            local nextPosition = utf8.offset(text, 2, bytePosition)
+            if not nextPosition then
+                nextPosition = #text + 1
+            end
+            table.insert(characters, string.sub(text, bytePosition, nextPosition - 1))
+            bytePosition = nextPosition
+        end
+    end)
+
+    if not ok then
+        table.clear(characters)
+        for index = 1, #text do
+            table.insert(characters, string.sub(text, index, index))
+        end
+    end
+
+    return characters
+end
+
+local function updateRootWidth()
+    if not toastRoot then
+        return
+    end
+
+    local camera = workspace.CurrentCamera
+    local viewportWidth = camera and camera.ViewportSize.X or 1280
+    local width = math.max(220, math.min(360, viewportWidth - 28))
+    toastRoot.Size = UDim2.new(0, width, 1, -100)
+end
+
+local function createGui()
+    if screenGui and screenGui.Parent then
+        return
+    end
+
+    if not LOCAL_PLAYER then
+        error("DuskyNotifications must be required from a LocalScript/client ModuleScript context.")
+    end
+
+    local playerGui = LOCAL_PLAYER:WaitForChild("PlayerGui")
+
+    screenGui = make("ScreenGui", {
+        Name = "DuskyNotificationsGui",
+        ResetOnSpawn = false,
+        IgnoreGuiInset = true,
+        DisplayOrder = 120,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    }, playerGui)
+
+    toastRoot = make("Frame", {
+        Name = "ToastStack",
+        AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, -16, 0, 72),
+        Size = UDim2.new(0, 360, 1, -100),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ClipsDescendants = false,
+    }, screenGui)
+
+    make("UIListLayout", {
+        Name = "StackLayout",
+        FillDirection = Enum.FillDirection.Vertical,
+        HorizontalAlignment = Enum.HorizontalAlignment.Right,
+        VerticalAlignment = Enum.VerticalAlignment.Top,
+        SortOrder = Enum.SortOrder.LayoutOrder,
+        Padding = UDim.new(0, 9),
+    }, toastRoot)
+
+    updateRootWidth()
+    local camera = workspace.CurrentCamera
+    if camera then
+        viewportConnection = camera:GetPropertyChangedSignal("ViewportSize"):Connect(updateRootWidth)
+    end
+end
+
+local function makeCard(item, layoutOrder)
+    local style = item.Style
+
+    local holder = make("Frame", {
+        Name = "NotificationSlot_" .. tostring(item.Id),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        ClipsDescendants = false,
+        LayoutOrder = layoutOrder,
+    }, toastRoot)
+
+    local card = make("Frame", {
+        Name = "NotificationCard",
+        BackgroundColor3 = COLORS.Background,
+        BackgroundTransparency = 0.08,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        Position = UDim2.new(0, 390, 0, 0),
+        Rotation = 9,
+        ClipsDescendants = true,
+    }, holder)
+
+    make("UICorner", {
+        CornerRadius = UDim.new(0, 13),
+    }, card)
+
+    make("UIStroke", {
+        Color = style.Accent,
+        Transparency = 0.52,
+        Thickness = 1,
+    }, card)
+
+    make("UIPadding", {
+        PaddingTop = UDim.new(0, 11),
+        PaddingBottom = UDim.new(0, 10),
+        PaddingLeft = UDim.new(0, 12),
+        PaddingRight = UDim.new(0, 12),
+    }, card)
+
+    local content = make("Frame", {
+        Name = "Content",
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        ClipsDescendants = true,
+    }, card)
+
+    make("UIListLayout", {
+        FillDirection = Enum.FillDirection.Vertical,
+        HorizontalAlignment = Enum.HorizontalAlignment.Left,
+        VerticalAlignment = Enum.VerticalAlignment.Top,
+        SortOrder = Enum.SortOrder.LayoutOrder,
+        Padding = UDim.new(0, 6),
+    }, content)
+
+    local header = make("Frame", {
+        Name = "Header",
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 25),
+        LayoutOrder = 1,
+        ClipsDescendants = true,
+    }, content)
+
+    local iconBadge = make("Frame", {
+        Name = "TypeIcon",
+        BackgroundColor3 = style.Accent,
+        BackgroundTransparency = 0.84,
+        BorderSizePixel = 0,
+        Size = UDim2.fromOffset(24, 24),
+        Position = UDim2.fromOffset(0, 0),
+    }, header)
+    make("UICorner", {
+        CornerRadius = UDim.new(0, 7),
+    }, iconBadge)
+    make("TextLabel", {
+        Name = "Glyph",
+        BackgroundTransparency = 1,
+        Size = UDim2.fromScale(1, 1),
+        Font = Enum.Font.GothamBold,
+        Text = item.Icon or style.Glyph,
+        TextColor3 = style.Accent,
+        TextSize = 16,
+        TextXAlignment = Enum.TextXAlignment.Center,
+        TextYAlignment = Enum.TextYAlignment.Center,
+    }, iconBadge)
+
+    make("TextLabel", {
+        Name = "Title",
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(32, 0),
+        Size = UDim2.new(1, -66, 1, 0),
+        Font = Enum.Font.GothamSemibold,
+        Text = item.Title,
+        TextColor3 = COLORS.Text,
+        TextSize = 14,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        TextWrapped = false,
+        ClipsDescendants = true,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center,
+    }, header)
+
+    local closeButton = make("TextButton", {
+        Name = "Dismiss",
+        AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, 0, 0, 0),
+        Size = UDim2.fromOffset(24, 24),
+        BackgroundColor3 = COLORS.Surface,
+        BackgroundTransparency = 0.35,
+        BorderSizePixel = 0,
+        AutoButtonColor = true,
+        Font = Enum.Font.Gotham,
+        Text = "×",
+        TextColor3 = COLORS.Muted,
+        TextSize = 18,
+    }, header)
+    make("UICorner", {
+        CornerRadius = UDim.new(1, 0),
+    }, closeButton)
+
+    local overflowConfig = DuskyNotifications.Config
+        and DuskyNotifications.Config.TextOverflow
+        or DEFAULT_CONFIG.TextOverflow
+    local overflowMode = string.lower(tostring(overflowConfig.Mode or "Ellipsis"))
+    local clipOverflow = overflowConfig.Enabled ~= false
+        and (overflowMode == "clip" or overflowMode == "ellipsis")
+    local messageHeight = math.max(18, tonumber(overflowConfig.MessageHeight) or 38)
+
+    local body = make("TextLabel", {
+        Name = "Message",
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Size = clipOverflow and UDim2.new(1, 0, 0, messageHeight) or UDim2.new(1, 0, 0, 0),
+        AutomaticSize = clipOverflow and Enum.AutomaticSize.None or Enum.AutomaticSize.Y,
+        Font = Enum.Font.Gotham,
+        Text = "",
+        TextColor3 = COLORS.Muted,
+        TextSize = 13,
+        TextWrapped = true,
+        TextTruncate = Enum.TextTruncate.None,
+        ClipsDescendants = clipOverflow,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        LayoutOrder = 2,
+    }, content)
+
+    local progressTrack = make("Frame", {
+        Name = "LifetimeTrack",
+        BackgroundColor3 = COLORS.Track,
+        BackgroundTransparency = 0.88,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 2),
+        LayoutOrder = 3,
+    }, content)
+    make("UICorner", {
+        CornerRadius = UDim.new(1, 0),
+    }, progressTrack)
+
+    local progressFill = make("Frame", {
+        Name = "Fill",
+        BackgroundColor3 = style.Accent,
+        BorderSizePixel = 0,
+        Size = UDim2.fromScale(1, 1),
+    }, progressTrack)
+    make("UICorner", {
+        CornerRadius = UDim.new(1, 0),
+    }, progressFill)
+
+    closeButton.Activated:Connect(function()
+        item.Cancelled = true
+    end)
+
+    return holder, card, body, progressFill
+end
+
+local function getOverflowConfig()
+    return (DuskyNotifications.Config and DuskyNotifications.Config.TextOverflow)
+        or DEFAULT_CONFIG.TextOverflow
+end
+
+local function textFitsInLabel(label, text, width, height)
+    local ok, measured = pcall(function()
+        return TextService:GetTextSize(
+            text,
+            label.TextSize,
+            label.Font,
+            Vector2.new(width, 100000)
+        )
+    end)
+
+    if not ok or typeof(measured) ~= "Vector2" then
+        return false
+    end
+
+    return measured.X &lt;= width + 1 and measured.Y &lt;= height + 1
+end
+
+local function getConservativeCharacterLimit(label, width, height)
+    -- TextService measurements can differ slightly from the final TextLabel layout.
+    -- This conservative cap is a second guard so very long subtitles can never
+    -- continue typing invisible characters behind a clipped viewport.
+    local fontSize = math.max(8, tonumber(label.TextSize) or 13)
+    local estimatedCharacterWidth = math.max(5, fontSize * 0.57)
+    local estimatedLineHeight = math.max(12, fontSize * 1.2)
+    local estimatedLines = math.max(1, math.floor((height + 1) / estimatedLineHeight))
+    local estimate = math.floor((width / estimatedCharacterWidth) * estimatedLines * 0.88)
+    return math.max(1, estimate)
+end
+
+local function getMessageForDisplay(label, message)
+    local overflowConfig = getOverflowConfig()
+    local enabled = overflowConfig.Enabled ~= false
+    local mode = string.lower(tostring(overflowConfig.Mode or "Ellipsis"))
+
+    if not enabled or mode ~= "ellipsis" or message == "" then
+        return message, false
+    end
+
+    -- Wait briefly for Roblox UI layout to resolve before measuring the real
+    -- message viewport. The card has already completed its swing-in animation.
+    for _ = 1, 6 do
+        if label.AbsoluteSize.X &gt; 0 and label.AbsoluteSize.Y &gt; 0 then
+            break
+        end
+        RunService.Heartbeat:Wait()
+    end
+
+    local width = math.max(1, label.AbsoluteSize.X)
+    local height = math.max(1, label.AbsoluteSize.Y)
+    local characters = splitUtf8(message)
+    local safeCharacterLimit = getConservativeCharacterLimit(label, width, height)
+
+    if #characters &lt;= safeCharacterLimit
+        and textFitsInLabel(label, message, width, height) then
+        return message, false
+    end
+
+    local ellipsis = tostring(overflowConfig.Ellipsis or "…")
+    if ellipsis == "" then
+        ellipsis = "…"
+    end
+
+    local function candidateFor(prefixLength)
+        local prefix = prefixLength &gt; 0
+            and table.concat(characters, "", 1, prefixLength)
+            or ""
+        return prefix .. ellipsis
+    end
+
+    -- Bound the search with the conservative cap as well as measured text size.
+    -- This protects against TextService reporting a fitting size when the final
+    -- wrapped TextLabel would still clip the tail of a very long message.
+    local low = 0
+    local high = math.min(#characters, safeCharacterLimit)
+    local best = 0
+
+    while low &lt;= high do
+        local middle = math.floor((low + high) / 2)
+        local candidate = candidateFor(middle)
+
+        if textFitsInLabel(label, candidate, width, height) then
+            best = middle
+            low = middle + 1
+        else
+            high = middle - 1
+        end
+    end
+
+    return candidateFor(best), true
+end
+
+local function typeMessage(label, message, characterDelay, item)
+    if message == "" then
+        return
+    end
+
+    local displayMessage, truncated = getMessageForDisplay(label, message)
+    item.DisplayMessage = displayMessage
+    item.MessageTruncated = truncated
+
+    local characters = splitUtf8(displayMessage)
+    if #characters == 0 then
+        label.Text = ""
+        return
+    end
+
+    if characterDelay &lt;= 0 then
+        label.Text = displayMessage
+        return
+    end
+
+    local output = table.create(#characters)
+    local finalIndex = #characters
+
+    for index, character in ipairs(characters) do
+        if item.Cancelled then
+            return
+        end
+
+        output[index] = character
+        label.Text = table.concat(output)
+
+        -- When truncated, the final character is the ellipsis. Stop the subtitle
+        -- typewriter immediately on that character; never continue through the
+        -- original source message behind the clipped viewport.
+        if truncated and index == finalIndex then
+            break
+        end
+
+        if index &lt; finalIndex then
+            task.wait(characterDelay)
+        end
+    end
+end
+
+local function playToast(item, layoutOrder)
+    local holder, card, body, progressFill = makeCard(item, layoutOrder)
+    item.Holder = holder
+
+    local enterTween = TweenService:Create(
+        card,
+        TweenInfo.new(0.42, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+        {
+            Position = UDim2.new(0, 0, 0, 0),
+            Rotation = 0,
+        }
+    )
+    enterTween:Play()
+    enterTween.Completed:Wait()
+
+    if not item.Cancelled then
+        typeMessage(body, item.Message, item.CharacterDelay, item)
+    end
+
+    if not item.Cancelled and item.Duration &gt; 0 then
+        local progressTween = TweenService:Create(
+            progressFill,
+            TweenInfo.new(item.Duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out),
+            { Size = UDim2.new(0, 0, 1, 0) }
+        )
+        progressTween:Play()
+
+        local elapsed = 0
+        while elapsed &lt; item.Duration and not item.Cancelled do
+            local step = math.min(0.05, item.Duration - elapsed)
+            task.wait(step)
+            elapsed += step
+        end
+    elseif not item.Cancelled then
+        while not item.Cancelled do
+            task.wait(0.1)
+        end
+    end
+
+    if card and card.Parent then
+        local exitTween = TweenService:Create(
+            card,
+            TweenInfo.new(0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.In),
+            {
+                Position = UDim2.new(0, 390, 0, 0),
+                Rotation = -8,
+            }
+        )
+        exitTween:Play()
+        exitTween.Completed:Wait()
+    end
+
+    if holder then
+        holder:Destroy()
+    end
+
+    live[item.Id] = nil
+end
+
+local function drainQueue()
+    if draining or not started then
+        return
+    end
+    draining = true
+
+    while started and visibleCount &lt; MAX_VISIBLE and #queue &gt; 0 do
+        local item = table.remove(queue, 1)
+        visibleCount += 1
+        task.spawn(function()
+            local ok, err = xpcall(function()
+                playToast(item, item.Id)
+            end, debug.traceback)
+
+            if not ok then
+                warn("[DUSKY][NOTIFICATIONS] Toast error: " .. tostring(err))
+                if item.Holder then
+                    item.Holder:Destroy()
+                end
+                live[item.Id] = nil
+            end
+
+            visibleCount = math.max(0, visibleCount - 1)
+            drainQueue()
+        end)
+    end
+
+    draining = false
+end
+
+local function createTestPanel()
+    if not RunService:IsStudio() or testPanelGui or not screenGui then
+        return
+    end
+
+    testPanelGui = make("Frame", {
+        Name = "DuskyNotificationTests",
+        AnchorPoint = Vector2.new(0, 1),
+        Position = UDim2.new(0, 14, 1, -14),
+        Size = UDim2.fromOffset(190, 244),
+        BackgroundColor3 = COLORS.Background,
+        BackgroundTransparency = 0.04,
+        BorderSizePixel = 0,
+        Visible = false,
+    }, screenGui)
+    make("UICorner", { CornerRadius = UDim.new(0, 12) }, testPanelGui)
+    make("UIStroke", {
+        Color = Color3.fromRGB(104, 97, 117),
+        Transparency = 0.55,
+        Thickness = 1,
+    }, testPanelGui)
+    make("UIPadding", {
+        PaddingTop = UDim.new(0, 10),
+        PaddingBottom = UDim.new(0, 10),
+        PaddingLeft = UDim.new(0, 10),
+        PaddingRight = UDim.new(0, 10),
+    }, testPanelGui)
+
+    make("TextLabel", {
+        Name = "Heading",
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 0, 24),
+        Font = Enum.Font.GothamBold,
+        Text = "DUSKY NOTIFICATIONS",
+        TextColor3 = COLORS.Text,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, testPanelGui)
+
+    local buttons = make("Frame", {
+        Name = "Buttons",
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(0, 31),
+        Size = UDim2.new(1, 0, 1, -31),
+    }, testPanelGui)
+    make("UIListLayout", {
+        FillDirection = Enum.FillDirection.Vertical,
+        Padding = UDim.new(0, 5),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, buttons)
+
+    local samples = {
+        { Type = "Info", Title = "Information", Message = "This is an informational notification." },
+        { Type = "Success", Title = "Checkpoint reached!", Message = "Your progress has been saved." },
+        { Type = "Warning", Title = "Careful!", Message = "You're approaching a restricted area." },
+        { Type = "Error", Title = "Action failed", Message = "Something went wrong. Please try again." },
+        {
+            Type = "Info",
+            Title = "A deliberately very long notification title that should be clipped",
+            Message =
+                "This is a deliberately overlong notification message used to verify that "
+                .. "DUSKY keeps the notification card at its normal fixed size. "
+                .. "The subtitle should type only the fitting prefix, type one final ellipsis, and stop immediately. "
+                .. "It must never keep typing hidden characters after the ellipsis.",
+        },
+    }
+
+    for index, sample in ipairs(samples) do
+        local style = TYPE_STYLES[sample.Type]
+        local button = make("TextButton", {
+            Name = index == 5 and "LongTextTest" or (sample.Type .. "Test"),
+            BackgroundColor3 = COLORS.Surface,
+            BackgroundTransparency = 0.08,
+            BorderSizePixel = 0,
+            Size = UDim2.new(1, 0, 0, 31),
+            AutoButtonColor = true,
+            Font = Enum.Font.GothamMedium,
+            Text = index == 5 and "LONG TEXT TEST" or sample.Type,
+            TextColor3 = style.Accent,
+            TextSize = 12,
+            LayoutOrder = index,
+        }, buttons)
+        make("UICorner", { CornerRadius = UDim.new(0, 7) }, button)
+        button.Activated:Connect(function()
+            DuskyNotifications.Notify({
+                Title = sample.Title,
+                Message = sample.Message,
+                Type = sample.Type,
+                Duration = 4.5,
+            })
+        end)
+    end
+
+    local toggle = make("TextButton", {
+        Name = "TestPanelToggle",
+        AnchorPoint = Vector2.new(0, 1),
+        Position = UDim2.new(0, 14, 1, -14),
+        Size = UDim2.fromOffset(124, 29),
+        BackgroundColor3 = COLORS.Background,
+        BackgroundTransparency = 0.04,
+        BorderSizePixel = 0,
+        AutoButtonColor = true,
+        Font = Enum.Font.GothamSemibold,
+        Text = "DUSKY TESTS  [F7]",
+        TextColor3 = COLORS.Text,
+        TextSize = 10,
+    }, screenGui)
+    make("UICorner", { CornerRadius = UDim.new(0, 8) }, toggle)
+    make("UIStroke", {
+        Color = Color3.fromRGB(104, 97, 117),
+        Transparency = 0.6,
+        Thickness = 1,
+    }, toggle)
+
+    toggle.Activated:Connect(function()
+        testPanelGui.Visible = not testPanelGui.Visible
+    end)
+
+    inputConnection = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+        if gameProcessed then
+            return
+        end
+        if input.KeyCode == Enum.KeyCode.F7 and testPanelGui then
+            testPanelGui.Visible = not testPanelGui.Visible
+        end
+    end)
+end
+
+function DuskyNotifications.Start(context)
+    if started then
+        return true
+    end
+
+    startContext = context
+    createGui()
+    started = true
+    createTestPanel()
+    local overflowConfig = DuskyNotifications.Config
+        and DuskyNotifications.Config.TextOverflow
+        or DEFAULT_CONFIG.TextOverflow
+    safeContextLog(
+        "Notifications initialized (MOI-style swing + "
+            .. "ellipsis-terminating typewriter renderer; text overflow: "
+            .. tostring(overflowConfig.Mode or "Ellipsis")
+            .. ")."
+    )
+    return true
+end
+
+function DuskyNotifications.Notify(options)
+    if type(options) ~= "table" then
+        error("DuskyNotifications.Notify expects an options table.", 2)
+    end
+
+    if not started then
+        DuskyNotifications.Start()
+    end
+
+    nextId += 1
+    local normalizedType, style = getStyle(options.Type)
+    local duration = tonumber(options.Duration)
+    if duration == nil then
+        duration = DEFAULT_DURATION
+    end
+    duration = math.max(0, duration)
+
+    local characterDelay = tonumber(options.CharacterDelay)
+    if characterDelay == nil then
+        characterDelay = DEFAULT_CHARACTER_DELAY
+    end
+    characterDelay = math.max(0, math.min(0.12, characterDelay))
+
+    local item = {
+        Id = nextId,
+        Type = normalizedType,
+        Style = style,
+        Icon = options.Icon ~= nil and tostring(options.Icon) or nil,
+        Title = tostring(options.Title or "Notification"),
+        Message = tostring(options.Message or ""),
+        Duration = duration,
+        CharacterDelay = characterDelay,
+        Cancelled = false,
+        Priority = tonumber(options.Priority) or 0,
+    }
+
+    if #queue &gt;= MAX_QUEUED then
+        local discarded = table.remove(queue, 1)
+        if discarded then
+            discarded.Cancelled = true
+            live[discarded.Id] = nil
+        end
+        warn("[DUSKY][NOTIFICATIONS] Queue limit reached; discarded the oldest queued notification.")
+    end
+
+    table.insert(queue, item)
+    live[item.Id] = item
+    drainQueue()
+    return item.Id
+end
+
+function DuskyNotifications.ClearAll()
+    table.clear(queue)
+    for _, item in pairs(live) do
+        item.Cancelled = true
+    end
+    -- Queued entries have no worker to remove them later. Clear the registry too.
+    table.clear(live)
+end
+
+function DuskyNotifications.Stop()
+    DuskyNotifications.ClearAll()
+    started = false
+
+    if viewportConnection then
+        viewportConnection:Disconnect()
+        viewportConnection = nil
+    end
+    if inputConnection then
+        inputConnection:Disconnect()
+        inputConnection = nil
+    end
+    if screenGui then
+        screenGui:Destroy()
+    end
+
+    screenGui = nil
+    toastRoot = nil
+    testPanelGui = nil
+    startContext = nil
+    visibleCount = 0
+end
+
+return DuskyNotifications
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX00000002"><Properties><string name="Name">OverheadIdentityClient</string><ProtectedString name="Source">--!strict
+-- Managed by Dusky. This module is started by the Dusky bootstrap.
+local Module = {}
+
+function Module.Start(context: any)
+	-- Modern Overhead Chat - client renderer
+	-- Place this LocalScript in StarterPlayer &gt; StarterPlayerScripts.
+	--
+	-- Messages are read from TextChatService.MessageReceived. TextChatMessage.Text
+	-- is the filtered text delivered to this client. This script only renders it.
+
+	local Players = game:GetService("Players")
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+	local TextChatService = game:GetService("TextChatService")
+	local TextService = game:GetService("TextService")
+	local TweenService = game:GetService("TweenService")
+	local UserInputService = game:GetService("UserInputService")
+	local RunService = game:GetService("RunService")
+
+	local LocalPlayer = Players.LocalPlayer
+	local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+	local DuskyFolder = ReplicatedStorage:WaitForChild("Dusky")
+	local Shared = DuskyFolder:WaitForChild("Shared")
+	local Config = require(Shared:WaitForChild("ModernBubbleChatConfig"))
+
+	local Appearance = Config.Appearance
+	local Animation = Config.Animation
+	local Limits = Config.Limits
+	local IdentityConfig = Config.Identity
+	local PresenceConfig = Config.Presence
+
+	-- The server creates this RemoteEvent during startup. Use a bounded wait so a
+	-- server-side startup error produces a useful message instead of an endless yield.
+	local remoteInstance = ReplicatedStorage:WaitForChild(Config.Server.RemoteName, 15)
+	if not remoteInstance or not remoteInstance:IsA("RemoteEvent") then
+		error(
+			("[ModernBubbleChat] Missing RemoteEvent '%s'. Check ModernBubbleChatServer for startup errors.")
+				:format(Config.Server.RemoteName)
+		)
+	end
+	local Remote = remoteInstance :: RemoteEvent
+
+	-- Resolve Accanthis once. If the family cannot be resolved on this client,
+	-- use the configured Enum.Font fallback instead.
+	local FONT_FACE: Font
+	local fontLoaded, resolvedFont = pcall(function()
+		return Font.fromName(
+			Config.Font.FamilyName,
+			Config.Font.Weight,
+			Config.Font.Style
+		)
+	end)
+
+	if fontLoaded then
+		FONT_FACE = resolvedFont
+	else
+		FONT_FACE = Font.fromEnum(Config.Font.Fallback)
+		context:Warn("Accanthis could not be resolved; using the fallback font.")
+	end
+
+	-- Roblox's default name-color palette, used when a player is not on a Team.
+	local NAME_COLORS = {
+		BrickColor.new("Bright red").Color,
+		BrickColor.new("Bright blue").Color,
+		BrickColor.new("Earth green").Color,
+		BrickColor.new("Bright violet").Color,
+		BrickColor.new("Bright orange").Color,
+		BrickColor.new("Bright yellow").Color,
+		BrickColor.new("Light reddish violet").Color,
+		BrickColor.new("Brick yellow").Color,
+	}
+
+	local layers: {[Player]: any} = {}
+	local identityLayers: {[Player]: any} = {}
+	local playerConnections: {[Player]: {RBXScriptConnection}} = {}
+	local glyphWidthCache: {[string]: number} = {}
+
+	local function getUsernameColor(username: string): Color3
+		local value = 0
+		local length = #username
+
+		for index = 1, length do
+			local charValue = string.byte(string.sub(username, index, index))
+			local reverseIndex = length - index + 1
+
+			if length % 2 == 1 then
+				reverseIndex -= 1
+			end
+
+			if reverseIndex % 4 &gt;= 2 then
+				charValue = -charValue
+			end
+
+			value += charValue
+		end
+
+		return NAME_COLORS[(value % #NAME_COLORS) + 1]
+	end
+
+	local function getAccentColor(player: Player): Color3
+		local customAccent = player:GetAttribute(Config.Server.AccentAttribute)
+
+		if typeof(customAccent) == "Color3" then
+			return customAccent
+		end
+
+		if player.Team then
+			return player.Team.TeamColor.Color
+		end
+
+		return getUsernameColor(player.Name)
+	end
+
+	local function getGraphemes(text: string): {string}
+		local result = {}
+
+		if utf8.graphemes then
+			local success = pcall(function()
+				for firstByte, lastByte in utf8.graphemes(text) do
+					table.insert(result, string.sub(text, firstByte, lastByte))
+				end
+			end)
+
+			if success then
+				return result
+			end
+
+			table.clear(result)
+		end
+
+		local success = pcall(function()
+			for _, codepoint in utf8.codes(text) do
+				table.insert(result, utf8.char(codepoint))
+			end
+		end)
+
+		if success then
+			return result
+		end
+
+		-- Defensive fallback for malformed UTF-8; TextChatService normally supplies
+		-- valid filtered text, so this branch should be unusual.
+		for index = 1, #text do
+			table.insert(result, string.sub(text, index, index))
+		end
+
+		return result
+	end
+
+	local function limitDisplayText(text: string): string
+		local graphemes = getGraphemes(text)
+		local maximum = Limits.MaxDisplayGraphemes
+
+		if #graphemes &lt;= maximum then
+			return text
+		end
+
+		local clipped = {}
+		for index = 1, math.max(1, maximum - 1) do
+			table.insert(clipped, graphemes[index])
+		end
+		table.insert(clipped, "…")
+
+		return table.concat(clipped)
+	end
+
+	local function fallbackGlyphWidth(glyph: string): number
+		if glyph == " " then
+			return math.max(4, math.ceil(Config.Font.Size * 0.34))
+		end
+
+		if glyph == "\t" then
+			return math.ceil(Config.Font.Size * 1.35)
+		end
+
+		return math.max(5, math.ceil(Config.Font.Size * 0.58))
+	end
+
+	local function measureGlyph(glyph: string): number
+		local cached = glyphWidthCache[glyph]
+		if cached then
+			return cached
+		end
+
+		local params = Instance.new("GetTextBoundsParams")
+		params.Text = glyph
+		params.Font = FONT_FACE
+		params.Size = Config.Font.Size
+		params.Width = 512
+		params.RichText = false
+
+		local success, bounds = pcall(function()
+			return TextService:GetTextBoundsAsync(params)
+		end)
+
+		params:Destroy()
+
+		local width
+		if success then
+			width = math.max(3, math.ceil(bounds.X + 0.5))
+		else
+			width = fallbackGlyphWidth(glyph)
+		end
+
+		glyphWidthCache[glyph] = width
+		return width
+	end
+
+	local function layoutMessage(text: string)
+		local glyphs = getGraphemes(text)
+		local positionedGlyphs = {}
+		local lineWidths = {}
+
+		local maxTextWidth = Appearance.MaxWidth - Appearance.PaddingX * 2
+		local currentX = 0
+		local currentLine = 1
+		local widestLine = 0
+		local truncatedByLines = false
+
+		for _, glyph in ipairs(glyphs) do
+			if glyph == "\n" then
+				lineWidths[currentLine] = currentX
+				widestLine = math.max(widestLine, currentX)
+				currentLine += 1
+				currentX = 0
+			else
+				local width = measureGlyph(glyph)
+				if glyph == "\t" then
+					width *= 3
+				end
+
+				local isSpace = glyph == " " or glyph == "\t"
+				if currentX &gt; 0 and currentX + width &gt; maxTextWidth then
+					lineWidths[currentLine] = currentX
+					widestLine = math.max(widestLine, currentX)
+					currentLine += 1
+					currentX = 0
+
+					if isSpace then
+						continue
+					end
+				end
+
+				if currentLine &gt; Limits.MaxLines then
+					truncatedByLines = true
+					break
+				end
+
+				table.insert(positionedGlyphs, {
+					Text = glyph,
+					X = currentX,
+					Y = (currentLine - 1) * Appearance.LineHeight,
+					Line = currentLine,
+					Width = width,
+				})
+
+				currentX += width
+			end
+
+			if currentLine &gt; Limits.MaxLines then
+				truncatedByLines = true
+				break
+			end
+		end
+
+		lineWidths[currentLine] = math.max(lineWidths[currentLine] or 0, currentX)
+		widestLine = math.max(widestLine, currentX)
+
+		if truncatedByLines and #positionedGlyphs &gt; 0 then
+			-- The visual line limit is a final safety cap. The source message remains
+			-- untouched in TextChatService.
+			local last = positionedGlyphs[#positionedGlyphs]
+			if last.Text ~= "…" then
+				local ellipsisWidth = measureGlyph("…")
+				table.insert(positionedGlyphs, {
+					Text = "…",
+					X = math.min(last.X + last.Width, maxTextWidth - ellipsisWidth),
+					Y = last.Y,
+					Line = last.Line,
+					Width = ellipsisWidth,
+				})
+				lineWidths[last.Line] = math.max(
+					lineWidths[last.Line] or 0,
+					positionedGlyphs[#positionedGlyphs].X + ellipsisWidth
+				)
+			end
+		end
+
+		local lineCount = math.clamp(currentLine, 1, Limits.MaxLines)
+		local bubbleWidth = math.clamp(
+			math.ceil(widestLine + Appearance.PaddingX * 2),
+			Appearance.MinWidth,
+			Appearance.MaxWidth
+		)
+		local bubbleHeight = Appearance.PaddingY * 2 + lineCount * Appearance.LineHeight
+
+		-- Center every line inside the rendered card. This matters most for a
+		-- one-character message: the minimum bubble width otherwise leaves it
+		-- visibly stranded on the left. Centering also balances short final lines.
+		local visibleCardWidth = bubbleWidth - 8
+		for _, glyph in ipairs(positionedGlyphs) do
+			local lineWidth = lineWidths[glyph.Line] or widestLine
+			local centerOffset = math.max(0, math.floor((visibleCardWidth - lineWidth) / 2))
+			glyph.X += centerOffset
+		end
+
+		-- The card is slightly shorter than the layout slot. Center the text block
+		-- in the visible card so one-line messages do not sit low.
+		local visibleCardHeight = bubbleHeight - 8
+		local textBlockHeight = lineCount * Appearance.LineHeight + 5
+		local textStartY = math.max(0, math.floor(
+			(visibleCardHeight - textBlockHeight) / 2
+		))
+
+		for _, glyph in ipairs(positionedGlyphs) do
+			glyph.Y += textStartY
+		end
+
+		return positionedGlyphs, bubbleWidth, bubbleHeight
+	end
+
+	local function updateLayerAccent(state)
+		if not state.Alive then
+			return
+		end
+
+		local accent = getAccentColor(state.Player)
+		for _, group in ipairs(state.Groups) do
+			if group.PanelStroke and group.PanelStroke.Parent then
+				group.PanelStroke.Color = accent
+			end
+			if group.PanelGlow and group.PanelGlow.Parent then
+				group.PanelGlow.Color = accent
+			end
+			if group.PanelSweepGradient then
+				group.PanelSweepGradient.Color = ColorSequence.new({
+					ColorSequenceKeypoint.new(0, accent),
+					ColorSequenceKeypoint.new(0.5, Color3.new(1, 1, 1)),
+					ColorSequenceKeypoint.new(1, accent),
+				})
+			end
+		end
+		for _, bubble in ipairs(state.Bubbles) do
+			if bubble.Rim and bubble.Rim.Parent then
+				bubble.Rim.Color = accent
+			end
+			if bubble.Glow and bubble.Glow.Parent then
+				bubble.Glow.Color = accent
+			end
+			if bubble.TailRim and bubble.TailRim.Parent then
+				bubble.TailRim.Color = accent
+			end
+			if bubble.TailGlow and bubble.TailGlow.Parent then
+				bubble.TailGlow.Color = accent
+			end
+			if bubble.RimRunner and bubble.RimRunner.Parent then
+				bubble.RimRunner.Color = accent
+			end
+			if bubble.RimRunnerGradient then
+				bubble.RimRunnerGradient.Color = ColorSequence.new({
+					ColorSequenceKeypoint.new(0, accent),
+					ColorSequenceKeypoint.new(0.5, Color3.new(1, 1, 1)),
+					ColorSequenceKeypoint.new(1, accent),
+				})
+			end
+		end
+	end
+
+	local function destroyLayer(state)
+		if not state or not state.Alive then
+			return
+		end
+
+		state.Alive = false
+
+		for _, connection in ipairs(state.Connections) do
+			connection:Disconnect()
+		end
+
+		if layers[state.Player] == state then
+			layers[state.Player] = nil
+		end
+
+		if state.Billboard then
+			state.Billboard:Destroy()
+		end
+	end
+
+	local function refreshLayer(state)
+		if not state.Alive then
+			return
+		end
+
+		if #state.Bubbles == 0 then
+			destroyLayer(state)
+			return
+		end
+
+		local totalHeight = Appearance.CanvasPadding * 2
+		for groupIndex, group in ipairs(state.Groups) do
+			group.Frame.LayoutOrder = groupIndex
+
+			local groupHeight = 0
+			local panelHeight = 0
+			local groupWidth = 0
+			for bubbleIndex, bubble in ipairs(group.Bubbles) do
+				bubble.Slot.LayoutOrder = bubbleIndex
+				groupHeight += bubble.Height -- includes the newest bubble's tail space
+				panelHeight += bubble.BodyHeight -- the glass panel ends before the tail
+				groupWidth = math.max(groupWidth, bubble.Width)
+				if bubbleIndex &lt; #group.Bubbles then
+					local gap = Appearance.ConnectedStackGap or 0
+					groupHeight += gap
+					panelHeight += gap
+				end
+			end
+
+			group.Frame.Size = UDim2.fromOffset(groupWidth, groupHeight)
+			group.Panel.Size = UDim2.fromOffset(groupWidth, panelHeight)
+			group.Content.Size = UDim2.fromOffset(groupWidth, groupHeight)
+			totalHeight += groupHeight
+			if groupIndex &lt; #state.Groups then
+				totalHeight += (Appearance.StackGap or 8)
+			end
+		end
+
+		state.Billboard.Size = UDim2.fromOffset(
+			Appearance.CanvasWidth,
+			totalHeight
+		)
+	end
+
+	local function updateGroupVisuals(group)
+		if not group or not group.Frame.Parent then
+			return
+		end
+
+		local count = #group.Bubbles
+		local isConnected = count &gt; 1
+
+		-- When two or more messages belong together, the group frame becomes
+		-- their single shared glass surface and colored outer rim.
+		group.Panel.BackgroundTransparency = if isConnected then 0.055 else 1
+		group.PanelStroke.Enabled = isConnected
+		group.PanelGlow.Enabled = isConnected
+		group.PanelStroke.Color = getAccentColor(group.Player)
+		group.PanelGlow.Color = getAccentColor(group.Player)
+
+		-- Every time a new row joins, sweep one highlight around the shared rim.
+		if count &lt; group.LastSweepCount then
+			group.LastSweepCount = count
+		elseif isConnected and count &gt; group.LastSweepCount then
+			group.LastSweepCount = count
+			if group.PanelSweepTween then
+				group.PanelSweepTween:Cancel()
+			end
+			group.PanelSweep.Enabled = true
+			group.PanelSweepGradient.Rotation = 0
+			group.PanelSweepTween = TweenService:Create(
+				group.PanelSweepGradient,
+				TweenInfo.new(Animation.RimSweepDuration, Enum.EasingStyle.Linear),
+				{ Rotation = 360 }
+			)
+			local sweepTween = group.PanelSweepTween
+			sweepTween.Completed:Connect(function(playbackState)
+				if playbackState == Enum.PlaybackState.Completed
+					and group.PanelSweep
+					and group.PanelSweep.Parent then
+					group.PanelSweep.Enabled = false
+				end
+			end)
+			group.PanelSweepTween:Play()
+		end
+
+		local latestIndex = count
+		for index, bubble in ipairs(group.Bubbles) do
+			local isOlder = index &lt; latestIndex
+			bubble.IsOlderInGroup = isOlder
+
+			-- Only the newest message keeps the speech nub. Older rows reclaim
+			-- the tail's reserved height so the cards physically touch.
+			if bubble.TailClip then
+				bubble.TailClip.Visible = not isOlder
+			end
+			if bubble.Tail then
+				bubble.Tail.Visible = not isOlder
+			end
+
+			bubble.Height = if isOlder
+				then bubble.BodyHeight
+				else bubble.AssemblyHeight
+
+			if bubble.Slot and bubble.Slot.Parent then
+				bubble.Slot.Size = UDim2.fromOffset(bubble.Width, bubble.Height)
+			end
+			if bubble.Shell and bubble.Shell.Parent then
+				bubble.Shell.Size = UDim2.fromOffset(bubble.Width - 8, bubble.Height)
+			end
+
+			if bubble.Separator then
+				bubble.Separator.Visible = isConnected and index &gt; 1
+			end
+
+			local textColor = if isOlder
+				then Appearance.ConnectedOlderTextColor
+				else Appearance.TextColor
+
+			for _, label in ipairs(bubble.Labels) do
+				label.TextColor3 = textColor
+			end
+
+			if isConnected then
+				-- The shared panel owns the group outline. Individual message cards
+				-- become transparent rows inside it instead of separate capsules.
+				if bubble.Card and bubble.Card.Parent then
+					bubble.Card.BackgroundTransparency = 1
+				end
+				if bubble.Rim and bubble.Rim.Parent then
+					bubble.Rim.Transparency = 1
+				end
+				if bubble.Glow and bubble.Glow.Parent then
+					bubble.Glow.Transparency = 1
+				end
+				if bubble.Shadow and bubble.Shadow.Parent then
+					bubble.Shadow.BackgroundTransparency = 1
+				end
+				if bubble.RimRunner and bubble.RimRunner.Parent then
+					bubble.RimRunner.Enabled = false
+				end
+			else
+				if bubble.Card and bubble.Card.Parent then
+					bubble.Card.BackgroundTransparency = 0.04
+				end
+				if bubble.Rim and bubble.Rim.Parent then
+					bubble.Rim.Transparency = Appearance.RimTransparency
+				end
+				if bubble.Glow and bubble.Glow.Parent then
+					bubble.Glow.Transparency = Appearance.GlowTransparency
+				end
+				if bubble.Shadow and bubble.Shadow.Parent then
+					bubble.Shadow.BackgroundTransparency = Appearance.ShadowTransparency
+				end
+				if bubble.RimRunner and bubble.RimRunner.Parent then
+					bubble.RimRunner.Enabled = true
+				end
+			end
+		end
+	end
+
+	local function createMessageGroup(state)
+		-- Frame is the invisible layout wrapper. It reserves the full height,
+		-- including the speech tail, so later groups never overlap it.
+		local frame = Instance.new("Frame")
+		frame.Name = "ConnectedMessageGroup"
+		frame.BackgroundTransparency = 1
+		frame.BorderSizePixel = 0
+		frame.Size = UDim2.fromOffset(0, 0)
+		frame.ClipsDescendants = false
+		frame.Parent = state.Stack
+
+		-- The visible glass panel ends at the bottom of the message body.
+		-- The speech tail is rendered outside this panel, not trapped inside a box.
+		local panel = Instance.new("Frame")
+		panel.Name = "ConnectedGlassPanel"
+		panel.BackgroundColor3 = Appearance.BackgroundBottom
+		panel.BackgroundTransparency = 1
+		panel.BorderSizePixel = 0
+		panel.Position = UDim2.fromOffset(0, 0)
+		panel.Size = UDim2.fromOffset(0, 0)
+		panel.ClipsDescendants = false
+		panel.ZIndex = 1
+		panel.Parent = frame
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, Appearance.CornerRadius)
+		corner.Parent = panel
+
+		local panelGradient = Instance.new("UIGradient")
+		panelGradient.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Appearance.BackgroundTop),
+			ColorSequenceKeypoint.new(1, Appearance.BackgroundBottom),
+		})
+		panelGradient.Rotation = 90
+		panelGradient.Parent = panel
+
+		-- Content is a separate layer so the tail can extend beyond the panel.
+		local content = Instance.new("Frame")
+		content.Name = "MessageContent"
+		content.BackgroundTransparency = 1
+		content.BorderSizePixel = 0
+		content.Size = UDim2.fromOffset(0, 0)
+		content.ClipsDescendants = false
+		content.ZIndex = 2
+		content.Parent = frame
+
+		local accent = getAccentColor(state.Player)
+
+		local panelGlow = Instance.new("UIStroke")
+		panelGlow.Name = "ConnectedGroupGlow"
+		panelGlow.Color = accent
+		panelGlow.Thickness = Appearance.GlowThickness
+		panelGlow.Transparency = Appearance.GlowTransparency
+		panelGlow.Enabled = false
+		panelGlow.Parent = panel
+
+		local panelStroke = Instance.new("UIStroke")
+		panelStroke.Name = "ConnectedGroupRim"
+		panelStroke.Color = accent
+		panelStroke.Thickness = Appearance.RimThickness
+		panelStroke.Transparency = Appearance.RimTransparency
+		panelStroke.Enabled = false
+		panelStroke.Parent = panel
+
+		local panelSweep = Instance.new("UIStroke")
+		panelSweep.Name = "ConnectedGroupRimSweep"
+		panelSweep.Color = accent
+		panelSweep.Thickness = Appearance.RimThickness + 1.15
+		panelSweep.Transparency = 0
+		panelSweep.Enabled = false
+		panelSweep.Parent = panel
+
+		local panelSweepGradient = Instance.new("UIGradient")
+		panelSweepGradient.Name = "ConnectedGroupSweepGradient"
+		panelSweepGradient.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, accent),
+			ColorSequenceKeypoint.new(0.5, Color3.new(1, 1, 1)),
+			ColorSequenceKeypoint.new(1, accent),
+		})
+		panelSweepGradient.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1),
+			NumberSequenceKeypoint.new(0.43, 1),
+			NumberSequenceKeypoint.new(0.5, 0.02),
+			NumberSequenceKeypoint.new(0.57, 1),
+			NumberSequenceKeypoint.new(1, 1),
+		})
+		panelSweepGradient.Rotation = 0
+		panelSweepGradient.Parent = panelSweep
+
+		local layout = Instance.new("UIListLayout")
+		layout.FillDirection = Enum.FillDirection.Vertical
+		layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+		layout.VerticalAlignment = Enum.VerticalAlignment.Top
+		layout.SortOrder = Enum.SortOrder.LayoutOrder
+		layout.Padding = UDim.new(0, Appearance.ConnectedStackGap or 0)
+		layout.Parent = content
+
+		local group = {
+			Player = state.Player,
+			Frame = frame,
+			Panel = panel,
+			Content = content,
+			Layout = layout,
+			PanelGlow = panelGlow,
+			PanelStroke = panelStroke,
+			PanelSweep = panelSweep,
+			PanelSweepGradient = panelSweepGradient,
+			PanelSweepTween = nil,
+			LastSweepCount = 1,
+			Bubbles = {},
+			LastMessageAt = os.clock(),
+			ExpiryToken = 0,
+		}
+
+		table.insert(state.Groups, group)
+		return group
+	end
+
+	local function removeBubbleRecord(state, bubble)
+		for index = #state.Bubbles, 1, -1 do
+			if state.Bubbles[index] == bubble then
+				table.remove(state.Bubbles, index)
+				break
+			end
+		end
+
+		local group = bubble.Group
+		if group then
+			for index = #group.Bubbles, 1, -1 do
+				if group.Bubbles[index] == bubble then
+					table.remove(group.Bubbles, index)
+					break
+				end
+			end
+
+			if #group.Bubbles == 0 then
+				if group.PanelSweepTween then
+					group.PanelSweepTween:Cancel()
+				end
+				if group.Frame then
+					group.Frame:Destroy()
+				end
+				for index = #state.Groups, 1, -1 do
+					if state.Groups[index] == group then
+						table.remove(state.Groups, index)
+						break
+					end
+				end
+			else
+				updateGroupVisuals(group)
+			end
+		end
+	end
+
+	--// IDENTITY PLATE + TYPING PRESENCE
+
+	local function mapPreferredInput(): string
+		local preferred = UserInputService.PreferredInput
+		if preferred == Enum.PreferredInput.Touch then
+			return "Mobile"
+		elseif preferred == Enum.PreferredInput.Gamepad or preferred == Enum.PreferredInput.MicroGamepad then
+			return "Controller"
+		end
+		return "Desktop"
+	end
+
+	local function updateIdentityPlate(state)
+		if not state or not state.Alive then
+			return
+		end
+		local player = state.Player
+		local accent = getAccentColor(player)
+		state.Rim.Color = accent
+		state.Glow.Color = accent
+		state.TypingStroke.Color = accent
+		for _, dot in ipairs(state.Dots) do
+			dot.TextColor3 = accent
+		end
+		for _, zzzLabel in ipairs(state.ZzzLabels or {}) do
+			zzzLabel.TextColor3 = accent:Lerp(Color3.new(1, 1, 1), 0.20)
+		end
+		state.NameLabel.Text = player.DisplayName
+		state.NameLabel.TextColor3 = IdentityConfig.PlateTextColor
+
+		local showTeam = IdentityConfig.ShowTeamBadge and player.Team ~= nil
+		state.TeamBadge.Visible = showTeam
+		if showTeam then
+			state.TeamBadge.Text = player.Team.Name
+			state.TeamBadge.BackgroundColor3 = player.Team.TeamColor.Color:Lerp(Color3.fromRGB(17, 18, 24), 0.72)
+			state.TeamBadge.TextColor3 = player.Team.TeamColor.Color
+			state.NameLabel.Size = UDim2.new(1, if state.SleepyActive then -128 else -92, 0, 23)
+			if state.SleepyFX then
+				state.SleepyFX.Position = UDim2.new(1, -110, 0, 2)
+			end
+		else
+			state.NameLabel.Size = UDim2.new(1, if state.SleepyActive then -58 else -22, 0, 23)
+			if state.SleepyFX then
+				state.SleepyFX.Position = UDim2.new(1, -40, 0, 2)
+			end
+		end
+
+		state.UsernameLabel.Visible = IdentityConfig.ShowUsername
+		state.UsernameLabel.Text = "@" .. player.Name
+		state.DeviceLabel.Visible = IdentityConfig.Device.Enabled
+		local device = player:GetAttribute(Config.Server.DeviceAttribute)
+		local deviceText = ""
+		if device == "Desktop" then
+			deviceText = "DESKTOP"
+		elseif device == "Mobile" then
+			deviceText = "MOBILE"
+		elseif device == "Controller" then
+			deviceText = "GAMEPAD"
+		end
+		state.DeviceLabel.Text = deviceText
+
+		local showRegion = IdentityConfig.Region.Enabled
+			and player:GetAttribute(Config.Server.ShowRegionAttribute) == true
+		local regionCode = player:GetAttribute(Config.Server.RegionAttribute)
+		state.RegionLabel.Visible = showRegion and typeof(regionCode) == "string" and #regionCode == 2
+		state.RegionLabel.Text = if state.RegionLabel.Visible then string.upper(regionCode) else ""
+		state.RegionLabel.TextColor3 = accent
+		state.MetadataRow.Visible = IdentityConfig.Device.Enabled or state.RegionLabel.Visible
+	end
+
+	local function stopTypingDotTweens(state)
+		for _, tween in ipairs(state.DotTweens) do
+			tween:Cancel()
+		end
+		table.clear(state.DotTweens)
+	end
+
+	local function setIdentityTyping(state, isTyping: boolean)
+		if not state or not state.Alive or state.TypingActive == isTyping then
+			return
+		end
+		state.TypingActive = isTyping
+		stopTypingDotTweens(state)
+		state.Typing.Visible = isTyping
+		state.Typing.Size = if isTyping
+			then UDim2.fromOffset(IdentityConfig.TypingWidth, IdentityConfig.TypingHeight)
+			else UDim2.fromOffset(IdentityConfig.TypingWidth, 0)
+		if isTyping then
+			for index, dot in ipairs(state.Dots) do
+				dot.TextTransparency = 0.58
+				local tween = TweenService:Create(
+					dot,
+					TweenInfo.new(
+						IdentityConfig.TypingDotDuration,
+						Enum.EasingStyle.Sine,
+						Enum.EasingDirection.InOut,
+						-1,
+						true,
+						(index - 1) * 0.15
+					),
+					{ TextTransparency = 0.04 }
+				)
+				table.insert(state.DotTweens, tween)
+				tween:Play()
+			end
+		end
+	end
+
+	local function stopSleepyZzz(state)
+		state.ZzzToken = (state.ZzzToken or 0) + 1
+		for _, tween in ipairs(state.ZzzTweens or {}) do
+			tween:Cancel()
+		end
+		table.clear(state.ZzzTweens or {})
+		if state.SleepyFX then
+			state.SleepyFX.Visible = false
+		end
+		for _, label in ipairs(state.ZzzLabels or {}) do
+			label.TextTransparency = 1
+		end
+	end
+
+	local function startSleepyZzz(state)
+		state.ZzzToken = (state.ZzzToken or 0) + 1
+		local token = state.ZzzToken
+		state.SleepyFX.Visible = true
+		local accent = getAccentColor(state.Player)
+
+		for index, label in ipairs(state.ZzzLabels) do
+			label.TextColor3 = accent:Lerp(Color3.new(1, 1, 1), 0.20)
+			label.TextTransparency = 0.12
+			label.Position = UDim2.fromOffset(0, 9)
+			task.delay((index - 1) * PresenceConfig.Zzz.Stagger, function()
+				if not state.Alive or not state.SleepyActive or state.ZzzToken ~= token then
+					return
+				end
+				local tween = TweenService:Create(
+					label,
+					TweenInfo.new(
+						PresenceConfig.Zzz.CycleDuration,
+						Enum.EasingStyle.Sine,
+						Enum.EasingDirection.Out,
+						-1,
+						false
+					),
+					{
+						Position = UDim2.fromOffset(2, 9 - PresenceConfig.Zzz.FloatPixels),
+						TextTransparency = 1,
+					}
+				)
+				table.insert(state.ZzzTweens, tween)
+				tween:Play()
+			end)
+		end
+	end
+
+	local function setIdentitySleepy(state, isSleepy: boolean)
+		if not state or not state.Alive or state.SleepyActive == isSleepy then
+			return
+		end
+		state.SleepyActive = isSleepy
+		updateIdentityPlate(state)
+		if isSleepy then
+			startSleepyZzz(state)
+		else
+			stopSleepyZzz(state)
+		end
+	end
+
+	local function destroyIdentityLayer(state)
+		if not state or not state.Alive then
+			return
+		end
+		stopSleepyZzz(state)
+		state.Alive = false
+		stopTypingDotTweens(state)
+		for _, connection in ipairs(state.Connections) do
+			connection:Disconnect()
+		end
+		if identityLayers[state.Player] == state then
+			identityLayers[state.Player] = nil
+		end
+		if state.Billboard then
+			state.Billboard:Destroy()
+		end
+	end
+
+	local function createIdentityLayer(player: Player, character: Model, anchor: BasePart)
+		local billboard = Instance.new("BillboardGui")
+		billboard.Name = "ModernIdentityPlate"
+		billboard.Adornee = anchor
+		billboard.Size = UDim2.fromOffset(IdentityConfig.PlateWidth, IdentityConfig.PlateCanvasHeight)
+		billboard.SizeOffset = Vector2.new(0, 0.5)
+		billboard.StudsOffset = Vector3.new(0, IdentityConfig.PlateHeightAboveHead, 0)
+		billboard.AlwaysOnTop = true
+		billboard.LightInfluence = 0
+		billboard.MaxDistance = IdentityConfig.DistanceFadeEnd + 5
+		billboard.ClipsDescendants = false
+		billboard.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		billboard.Parent = PlayerGui
+
+		local canvas = Instance.new("CanvasGroup")
+		canvas.Name = "IdentityCanvas"
+		canvas.BackgroundTransparency = 1
+		canvas.BorderSizePixel = 0
+		canvas.Size = UDim2.fromScale(1, 1)
+		canvas.GroupTransparency = 0
+		canvas.Parent = billboard
+
+		local list = Instance.new("UIListLayout")
+		list.FillDirection = Enum.FillDirection.Vertical
+		list.HorizontalAlignment = Enum.HorizontalAlignment.Center
+		list.VerticalAlignment = Enum.VerticalAlignment.Bottom
+		list.SortOrder = Enum.SortOrder.LayoutOrder
+		list.Padding = UDim.new(0, 4)
+		list.Parent = canvas
+
+		local typing = Instance.new("Frame")
+		typing.Name = "TypingCapsule"
+		typing.BackgroundColor3 = IdentityConfig.PlateBackgroundBottom
+		typing.BackgroundTransparency = 0.08
+		typing.BorderSizePixel = 0
+		typing.Size = UDim2.fromOffset(IdentityConfig.TypingWidth, 0)
+		typing.Visible = false
+		typing.LayoutOrder = 1
+		typing.Parent = canvas
+		local typingCorner = Instance.new("UICorner")
+		typingCorner.CornerRadius = UDim.new(1, 0)
+		typingCorner.Parent = typing
+		local typingStroke = Instance.new("UIStroke")
+		typingStroke.Thickness = 1
+		typingStroke.Transparency = 0.16
+		typingStroke.Parent = typing
+		local dotLayout = Instance.new("UIListLayout")
+		dotLayout.FillDirection = Enum.FillDirection.Horizontal
+		dotLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+		dotLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+		dotLayout.Padding = UDim.new(0, 3)
+		dotLayout.Parent = typing
+
+		local dots = {}
+		for index = 1, 3 do
+			local dot = Instance.new("TextLabel")
+			dot.Name = "TypingDot" .. index
+			dot.BackgroundTransparency = 1
+			dot.Size = UDim2.fromOffset(IdentityConfig.TypingDotSize, IdentityConfig.TypingDotSize)
+			dot.Font = Enum.Font.GothamBold
+			dot.Text = "•"
+			dot.TextSize = 17
+			dot.TextColor3 = Color3.new(1, 1, 1)
+			dot.TextTransparency = 0.55
+			dot.Parent = typing
+			table.insert(dots, dot)
+		end
+
+		local plate = Instance.new("Frame")
+		plate.Name = "IdentityPlate"
+		plate.BackgroundColor3 = IdentityConfig.PlateBackgroundBottom
+		plate.BackgroundTransparency = 0.10
+		plate.BorderSizePixel = 0
+		plate.Size = UDim2.fromOffset(IdentityConfig.PlateWidth - 8, IdentityConfig.PlateHeight)
+		plate.LayoutOrder = 2
+		plate.ClipsDescendants = true
+		plate.Parent = canvas
+		local plateCorner = Instance.new("UICorner")
+		plateCorner.CornerRadius = UDim.new(0, IdentityConfig.PlateCornerRadius)
+		plateCorner.Parent = plate
+		local plateGradient = Instance.new("UIGradient")
+		plateGradient.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, IdentityConfig.PlateBackgroundTop),
+			ColorSequenceKeypoint.new(1, IdentityConfig.PlateBackgroundBottom),
+		})
+		plateGradient.Rotation = 90
+		plateGradient.Parent = plate
+
+		local glow = Instance.new("UIStroke")
+		glow.Name = "IdentityGlow"
+		glow.Thickness = IdentityConfig.PlateGlowThickness
+		glow.Transparency = 0.90
+		glow.Parent = plate
+		local rim = Instance.new("UIStroke")
+		rim.Name = "IdentityRim"
+		rim.Thickness = IdentityConfig.PlateRimThickness
+		rim.Transparency = 0.10
+		rim.Parent = plate
+
+		local nameLabel = Instance.new("TextLabel")
+		nameLabel.Name = "DisplayName"
+		nameLabel.BackgroundTransparency = 1
+		nameLabel.Position = UDim2.fromOffset(11, 3)
+		nameLabel.Size = UDim2.new(1, -22, 0, 23)
+		nameLabel.FontFace = FONT_FACE
+		nameLabel.TextSize = IdentityConfig.PlateNameSize
+		nameLabel.TextXAlignment = Enum.TextXAlignment.Left
+		nameLabel.TextYAlignment = Enum.TextYAlignment.Center
+		nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+		nameLabel.Text = player.DisplayName
+		nameLabel.Parent = plate
+
+		local sleepyFX = Instance.new("Frame")
+		sleepyFX.Name = "SleepyZzz"
+		sleepyFX.BackgroundTransparency = 1
+		sleepyFX.BorderSizePixel = 0
+		sleepyFX.Position = UDim2.new(1, -40, 0, 2)
+		sleepyFX.Size = UDim2.fromOffset(PresenceConfig.Zzz.Width, PresenceConfig.Zzz.Height)
+		sleepyFX.ClipsDescendants = true
+		sleepyFX.Visible = false
+		sleepyFX.ZIndex = 5
+		sleepyFX.Parent = plate
+
+		local zzzLabels = {}
+		for index = 1, 2 do
+			local zzz = Instance.new("TextLabel")
+			zzz.Name = "ZzzStream" .. index
+			zzz.BackgroundTransparency = 1
+			zzz.BorderSizePixel = 0
+			zzz.Position = UDim2.fromOffset(0, 9)
+			zzz.Size = UDim2.fromOffset(PresenceConfig.Zzz.Width, PresenceConfig.Zzz.Height)
+			zzz.FontFace = FONT_FACE
+			zzz.Text = "Zzz"
+			zzz.TextSize = PresenceConfig.Zzz.TextSize
+			zzz.TextColor3 = getAccentColor(player)
+			zzz.TextTransparency = 1
+			zzz.TextXAlignment = Enum.TextXAlignment.Center
+			zzz.TextYAlignment = Enum.TextYAlignment.Center
+			zzz.ZIndex = 6
+			zzz.Parent = sleepyFX
+			table.insert(zzzLabels, zzz)
+		end
+
+		local teamBadge = Instance.new("TextLabel")
+		teamBadge.Name = "TeamBadge"
+		teamBadge.AnchorPoint = Vector2.new(1, 0)
+		teamBadge.Position = UDim2.new(1, -8, 0, 6)
+		teamBadge.Size = UDim2.fromOffset(66, 15)
+		teamBadge.BackgroundColor3 = Color3.fromRGB(35, 36, 45)
+		teamBadge.BackgroundTransparency = 0.12
+		teamBadge.BorderSizePixel = 0
+		teamBadge.Font = Enum.Font.GothamSemibold
+		teamBadge.TextSize = 9
+		teamBadge.TextTruncate = Enum.TextTruncate.AtEnd
+		teamBadge.TextXAlignment = Enum.TextXAlignment.Center
+		teamBadge.Parent = plate
+		local teamCorner = Instance.new("UICorner")
+		teamCorner.CornerRadius = UDim.new(1, 0)
+		teamCorner.Parent = teamBadge
+
+		local usernameLabel = Instance.new("TextLabel")
+		usernameLabel.Name = "Username"
+		usernameLabel.BackgroundTransparency = 1
+		usernameLabel.Position = UDim2.fromOffset(11, 25)
+		usernameLabel.Size = UDim2.new(1, -128, 0, 12)
+		usernameLabel.Font = Enum.Font.Gotham
+		usernameLabel.TextSize = IdentityConfig.PlateMetaSize
+		usernameLabel.TextColor3 = IdentityConfig.SecondaryTextColor
+		usernameLabel.TextXAlignment = Enum.TextXAlignment.Left
+		usernameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+		usernameLabel.Visible = IdentityConfig.ShowUsername
+		usernameLabel.Parent = plate
+
+		local metadataRow = Instance.new("Frame")
+		metadataRow.Name = "MetadataRow"
+		metadataRow.AnchorPoint = Vector2.new(1, 0)
+		metadataRow.Position = UDim2.new(1, -10, 0, 25)
+		metadataRow.Size = UDim2.fromOffset(104, 12)
+		metadataRow.BackgroundTransparency = 1
+		metadataRow.Parent = plate
+		local metadataLayout = Instance.new("UIListLayout")
+		metadataLayout.FillDirection = Enum.FillDirection.Horizontal
+		metadataLayout.HorizontalAlignment = Enum.HorizontalAlignment.Right
+		metadataLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+		metadataLayout.Padding = UDim.new(0, 7)
+		metadataLayout.SortOrder = Enum.SortOrder.LayoutOrder
+		metadataLayout.Parent = metadataRow
+
+		local deviceLabel = Instance.new("TextLabel")
+		deviceLabel.Name = "DeviceBadge"
+		deviceLabel.BackgroundTransparency = 1
+		deviceLabel.AutomaticSize = Enum.AutomaticSize.X
+		deviceLabel.Size = UDim2.fromOffset(0, 12)
+		deviceLabel.Font = Enum.Font.GothamSemibold
+		deviceLabel.TextSize = IdentityConfig.PlateMetaSize
+		deviceLabel.TextColor3 = IdentityConfig.SecondaryTextColor
+		deviceLabel.TextXAlignment = Enum.TextXAlignment.Right
+		deviceLabel.LayoutOrder = 1
+		deviceLabel.Parent = metadataRow
+
+		local regionLabel = Instance.new("TextLabel")
+		regionLabel.Name = "RegionBadge"
+		regionLabel.BackgroundTransparency = 1
+		regionLabel.AutomaticSize = Enum.AutomaticSize.X
+		regionLabel.Size = UDim2.fromOffset(0, 12)
+		regionLabel.Font = Enum.Font.GothamBold
+		regionLabel.TextSize = IdentityConfig.PlateMetaSize
+		regionLabel.TextXAlignment = Enum.TextXAlignment.Right
+		regionLabel.LayoutOrder = 2
+		regionLabel.Visible = false
+		regionLabel.Parent = metadataRow
+
+		local state = {
+			Player = player,
+			Character = character,
+			Anchor = anchor,
+			Billboard = billboard,
+			Canvas = canvas,
+			Plate = plate,
+			Rim = rim,
+			Glow = glow,
+			NameLabel = nameLabel,
+			SleepyFX = sleepyFX,
+			ZzzLabels = zzzLabels,
+			ZzzTweens = {},
+			ZzzToken = 0,
+			SleepyActive = false,
+			TeamBadge = teamBadge,
+			UsernameLabel = usernameLabel,
+			MetadataRow = metadataRow,
+			DeviceLabel = deviceLabel,
+			RegionLabel = regionLabel,
+			Typing = typing,
+			TypingStroke = typingStroke,
+			Dots = dots,
+			DotTweens = {},
+			TypingActive = false,
+			Connections = {},
+			Alive = true,
+			LastDistanceTransparency = -1,
+		}
+
+		typingStroke.Color = getAccentColor(player)
+		state.Connections = {
+			player:GetPropertyChangedSignal("Team"):Connect(function()
+				updateIdentityPlate(state)
+			end),
+			player:GetPropertyChangedSignal("TeamColor"):Connect(function()
+				updateIdentityPlate(state)
+			end),
+			player:GetPropertyChangedSignal("DisplayName"):Connect(function()
+				updateIdentityPlate(state)
+			end),
+			player:GetAttributeChangedSignal(Config.Server.AccentAttribute):Connect(function()
+				updateIdentityPlate(state)
+			end),
+			player:GetAttributeChangedSignal(Config.Server.DeviceAttribute):Connect(function()
+				updateIdentityPlate(state)
+			end),
+			player:GetAttributeChangedSignal(Config.Server.RegionAttribute):Connect(function()
+				updateIdentityPlate(state)
+			end),
+			player:GetAttributeChangedSignal(Config.Server.ShowRegionAttribute):Connect(function()
+				updateIdentityPlate(state)
+			end),
+			player:GetAttributeChangedSignal(Config.Server.TypingAttribute):Connect(function()
+				setIdentityTyping(state, player:GetAttribute(Config.Server.TypingAttribute) == true)
+			end),
+			player:GetAttributeChangedSignal(PresenceConfig.SleepyAttribute):Connect(function()
+				setIdentitySleepy(state, player:GetAttribute(PresenceConfig.SleepyAttribute) == true)
+			end),
+		}
+		identityLayers[player] = state
+		updateIdentityPlate(state)
+		setIdentityTyping(state, player:GetAttribute(Config.Server.TypingAttribute) == true)
+		setIdentitySleepy(state, player:GetAttribute(PresenceConfig.SleepyAttribute) == true)
+		return state
+	end
+
+	local function attachIdentityForCharacter(player: Player, character: Model)
+		task.spawn(function()
+			-- Resolve the anchor locally here so this function does not depend on
+			-- declaration order elsewhere in the renderer.
+			local anchor = character:FindFirstChild("Head")
+			if not (anchor and anchor:IsA("BasePart")) then
+				anchor = character:FindFirstChild("HumanoidRootPart")
+			end
+			if not (anchor and anchor:IsA("BasePart")) then
+				anchor = character:WaitForChild("Head", Limits.HeadWaitSeconds + 2)
+			end
+			if not (anchor and anchor:IsA("BasePart")) then
+				anchor = nil
+			end
+			if not anchor or player.Character ~= character then
+				return
+			end
+			local existing = identityLayers[player]
+			if existing then
+				destroyIdentityLayer(existing)
+			end
+			createIdentityLayer(player, character, anchor)
+		end)
+	end
+
+	-- One small privacy panel lets each player opt into sharing country-only metadata.
+	local function createIdentitySettings()
+		if not IdentityConfig.SettingsButtonEnabled or not IdentityConfig.Region.Enabled then
+			return
+		end
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "ModernIdentitySettings"
+		gui.ResetOnSpawn = false
+		gui.IgnoreGuiInset = true
+		gui.DisplayOrder = 30
+		gui.Parent = PlayerGui
+
+		local button = Instance.new("TextButton")
+		button.Name = "IdentitySettingsButton"
+		button.AnchorPoint = Vector2.new(1, 1)
+		button.Position = UDim2.new(1, -18, 1, -92)
+		button.Size = UDim2.fromOffset(42, 30)
+		button.BackgroundColor3 = IdentityConfig.PlateBackgroundBottom
+		button.BackgroundTransparency = 0.08
+		button.BorderSizePixel = 0
+		button.Text = "ID"
+		button.TextColor3 = IdentityConfig.PlateTextColor
+		button.TextSize = 12
+		button.Font = Enum.Font.GothamBold
+		button.Parent = gui
+		local buttonCorner = Instance.new("UICorner")
+		buttonCorner.CornerRadius = UDim.new(0, 9)
+		buttonCorner.Parent = button
+		local buttonStroke = Instance.new("UIStroke")
+		buttonStroke.Color = getAccentColor(LocalPlayer)
+		buttonStroke.Transparency = 0.18
+		buttonStroke.Thickness = 1
+		buttonStroke.Parent = button
+
+		local panel = Instance.new("Frame")
+		panel.Name = "PrivacyPanel"
+		panel.AnchorPoint = Vector2.new(1, 1)
+		panel.Position = UDim2.new(1, -18, 1, -130)
+		panel.Size = UDim2.fromOffset(236, 112)
+		panel.BackgroundColor3 = IdentityConfig.PlateBackgroundBottom
+		panel.BackgroundTransparency = 0.04
+		panel.BorderSizePixel = 0
+		panel.Visible = false
+		panel.Parent = gui
+		local panelCorner = Instance.new("UICorner")
+		panelCorner.CornerRadius = UDim.new(0, 12)
+		panelCorner.Parent = panel
+		local panelStroke = Instance.new("UIStroke")
+		panelStroke.Color = getAccentColor(LocalPlayer)
+		panelStroke.Transparency = 0.24
+		panelStroke.Thickness = 1
+		panelStroke.Parent = panel
+
+		local title = Instance.new("TextLabel")
+		title.BackgroundTransparency = 1
+		title.Position = UDim2.fromOffset(12, 8)
+		title.Size = UDim2.new(1, -24, 0, 18)
+		title.Font = Enum.Font.GothamBold
+		title.Text = "IDENTITY PRIVACY"
+		title.TextSize = 11
+		title.TextColor3 = IdentityConfig.PlateTextColor
+		title.TextXAlignment = Enum.TextXAlignment.Left
+		title.Parent = panel
+
+		local note = Instance.new("TextLabel")
+		note.BackgroundTransparency = 1
+		note.Position = UDim2.fromOffset(12, 28)
+		note.Size = UDim2.new(1, -24, 0, 27)
+		note.Font = Enum.Font.Gotham
+		note.Text = "Optional country badge. Country only; no city or precise location."
+		note.TextSize = 10
+		note.TextColor3 = IdentityConfig.SecondaryTextColor
+		note.TextWrapped = true
+		note.TextXAlignment = Enum.TextXAlignment.Left
+		note.TextYAlignment = Enum.TextYAlignment.Top
+		note.Parent = panel
+
+		local toggle = Instance.new("TextButton")
+		toggle.Name = "CountryBadgeToggle"
+		toggle.Position = UDim2.fromOffset(12, 65)
+		toggle.Size = UDim2.new(1, -24, 0, 34)
+		toggle.BackgroundColor3 = Color3.fromRGB(39, 40, 50)
+		toggle.BorderSizePixel = 0
+		toggle.Font = Enum.Font.GothamSemibold
+		toggle.TextSize = 11
+		toggle.TextColor3 = IdentityConfig.PlateTextColor
+		toggle.Parent = panel
+		local toggleCorner = Instance.new("UICorner")
+		toggleCorner.CornerRadius = UDim.new(0, 8)
+		toggleCorner.Parent = toggle
+
+		local function refreshToggle()
+			local enabled = LocalPlayer:GetAttribute(Config.Server.ShowRegionAttribute) == true
+			toggle.Text = if enabled then "COUNTRY BADGE  •  ON" else "COUNTRY BADGE  •  OFF"
+		end
+		refreshToggle()
+		LocalPlayer:GetAttributeChangedSignal(Config.Server.ShowRegionAttribute):Connect(refreshToggle)
+		toggle.Activated:Connect(function()
+			local enabled = LocalPlayer:GetAttribute(Config.Server.ShowRegionAttribute) == true
+			Remote:FireServer("Region", not enabled)
+		end)
+		button.Activated:Connect(function()
+			panel.Visible = not panel.Visible
+		end)
+		LocalPlayer:GetAttributeChangedSignal(Config.Server.AccentAttribute):Connect(function()
+			local accent = getAccentColor(LocalPlayer)
+			buttonStroke.Color = accent
+			panelStroke.Color = accent
+		end)
+	end
+
+	local function startDeviceDetection()
+		local function sendDevice()
+			Remote:FireServer("Device", mapPreferredInput())
+		end
+		sendDevice()
+		UserInputService:GetPropertyChangedSignal("PreferredInput"):Connect(sendDevice)
+	end
+
+	local function startTypingDetection()
+		local inputBar = TextChatService:FindFirstChildOfClass("ChatInputBarConfiguration")
+		if not inputBar then
+			inputBar = TextChatService:WaitForChild("ChatInputBarConfiguration", 8)
+		end
+		if not inputBar or not inputBar:IsA("ChatInputBarConfiguration") then
+			context:Warn("Default chat input configuration not found; typing presence is unavailable.")
+			return
+		end
+
+		local localTyping = false
+		local debounceToken = 0
+		local inputBox = inputBar.TextBox
+		local hasInputBox = inputBox ~= nil and inputBox:IsA("TextBox")
+		local function setLocalTyping(value: boolean)
+			if localTyping == value then
+				return
+			end
+			localTyping = value
+			Remote:FireServer("Typing", value)
+		end
+
+		local function scheduleTypingStart()
+			debounceToken += 1
+			local token = debounceToken
+			task.delay(IdentityConfig.TypingDebounce, function()
+				local hasDraft = not hasInputBox or (inputBox :: TextBox).Text ~= ""
+				if token == debounceToken and inputBar.IsFocused and hasDraft then
+					setLocalTyping(true)
+				end
+			end)
+		end
+
+		local function onFocusChanged()
+			debounceToken += 1
+			if inputBar.IsFocused then
+				if not hasInputBox or (inputBox :: TextBox).Text ~= "" then
+					scheduleTypingStart()
+				end
+			else
+				setLocalTyping(false)
+			end
+		end
+
+		inputBar:GetPropertyChangedSignal("IsFocused"):Connect(onFocusChanged)
+		if hasInputBox then
+			(inputBox :: TextBox):GetPropertyChangedSignal("Text"):Connect(function()
+				if inputBar.IsFocused and (inputBox :: TextBox).Text ~= "" then
+					scheduleTypingStart()
+				else
+					debounceToken += 1
+					setLocalTyping(false)
+				end
+			end)
+		end
+		if inputBar.IsFocused then
+			onFocusChanged()
+		end
+		-- Keep the server-side typing timeout alive while the default input stays focused.
+		task.spawn(function()
+			while inputBar.Parent do
+				task.wait(IdentityConfig.TypingHeartbeat)
+				if localTyping and inputBar.IsFocused then
+					Remote:FireServer("Typing", true)
+				elseif localTyping and not inputBar.IsFocused then
+					setLocalTyping(false)
+				end
+			end
+		end)
+		-- If a message is sent while the input retains focus, briefly clear presence.
+		TextChatService.MessageReceived:Connect(function(message)
+			if message.TextSource and message.TextSource.UserId == LocalPlayer.UserId then
+				setLocalTyping(false)
+			end
+		end)
+	end
+
+	local function startPresenceDetection()
+		if not PresenceConfig.Enabled then
+			return
+		end
+
+		local afkTimeout = PresenceConfig.AFKTimeout
+		if RunService:IsStudio() and PresenceConfig.StudioTestMode then
+			afkTimeout = PresenceConfig.StudioTestTimeout
+			context:Log(("Studio AFK test mode: Sleepy after %d seconds."):format(afkTimeout))
+		end
+
+		local lastActivityAt = os.clock()
+		local isSleepy = false
+		local isSpectral = false
+		local windowFocused = true
+
+		local function setSleepy(value: boolean)
+			if isSleepy == value then
+				return
+			end
+			isSleepy = value
+			Remote:FireServer("Sleepy", value)
+		end
+
+		local function setSpectral(value: boolean)
+			if isSpectral == value then
+				return
+			end
+			isSpectral = value
+			Remote:FireServer("Spectral", value)
+		end
+
+		local function registerActivity()
+			if not windowFocused then
+				return
+			end
+			lastActivityAt = os.clock()
+			if isSleepy then
+				setSleepy(false)
+			end
+		end
+
+		-- Any meaningful input wakes the player. Mouse movement is tracked separately
+		-- because Roblox reports it through InputChanged rather than InputBegan.
+		UserInputService.InputBegan:Connect(function(_input, _gameProcessed)
+			registerActivity()
+		end)
+
+		UserInputService.InputChanged:Connect(function(input, _gameProcessed)
+			local inputType = input.UserInputType
+			if inputType == Enum.UserInputType.MouseMovement
+				or inputType == Enum.UserInputType.MouseWheel
+				or inputType == Enum.UserInputType.Touch
+				or string.match(inputType.Name, "^Gamepad") ~= nil then
+				registerActivity()
+			end
+		end)
+
+		if PresenceConfig.SpectralOnWindowUnfocused then
+			UserInputService.WindowFocusReleased:Connect(function()
+				windowFocused = false
+				setSpectral(true)
+			end)
+			UserInputService.WindowFocused:Connect(function()
+				windowFocused = true
+				setSpectral(false)
+				-- Regaining focus alone does not wake a player; a real input does.
+			end)
+		end
+
+		-- Player.Idled is a second signal from Roblox's own idle classification.
+		-- It fires only on the client and supplements the more precise local timer.
+		LocalPlayer.Idled:Connect(function(idleSeconds)
+			if typeof(idleSeconds) == "number" and idleSeconds &gt;= afkTimeout then
+				setSleepy(true)
+			end
+		end)
+
+		Remote:FireServer("Sleepy", false)
+		Remote:FireServer("Spectral", false)
+
+		task.spawn(function()
+			while LocalPlayer.Parent do
+				task.wait(PresenceConfig.PollInterval)
+				if not isSleepy and os.clock() - lastActivityAt &gt;= afkTimeout then
+					setSleepy(true)
+				end
+			end
+		end)
+	end
+
+	local function createLayer(player: Player, character: Model, anchor: BasePart)
+		local billboard = Instance.new("BillboardGui")
+		billboard.Name = "ModernOverheadChat"
+		billboard.Adornee = anchor
+		billboard.Size = UDim2.fromOffset(Appearance.CanvasWidth, 80)
+		billboard.SizeOffset = Vector2.new(0, 0.5)
+		billboard.StudsOffset = Vector3.new(0, Appearance.HeightAboveHead, 0)
+		billboard.AlwaysOnTop = true
+		billboard.LightInfluence = 0
+		billboard.MaxDistance = Appearance.MaxDistance
+		billboard.ClipsDescendants = false
+		billboard.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		billboard.Parent = PlayerGui
+
+		local stack = Instance.new("Frame")
+		stack.Name = "BubbleStack"
+		stack.BackgroundTransparency = 1
+		stack.BorderSizePixel = 0
+		stack.Size = UDim2.fromScale(1, 1)
+		stack.ClipsDescendants = false
+		stack.Parent = billboard
+
+		local listLayout = Instance.new("UIListLayout")
+		listLayout.FillDirection = Enum.FillDirection.Vertical
+		listLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+		-- Center the whole stack in its BillboardGui canvas. Bottom alignment left
+		-- a lone message visibly pinned to the lower edge of the overhead area.
+		listLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+		listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+		listLayout.Padding = UDim.new(0, Appearance.StackGap or 8)
+		listLayout.Parent = stack
+
+		local state = {
+			Player = player,
+			Character = character,
+			Anchor = anchor,
+			Billboard = billboard,
+			Stack = stack,
+			Bubbles = {},
+			Groups = {},
+			Connections = {},
+			Alive = true,
+		}
+
+		state.Connections = {
+			player:GetPropertyChangedSignal("Team"):Connect(function()
+				updateLayerAccent(state)
+			end),
+			player:GetPropertyChangedSignal("TeamColor"):Connect(function()
+				updateLayerAccent(state)
+			end),
+			player:GetAttributeChangedSignal(Config.Server.AccentAttribute):Connect(function()
+				updateLayerAccent(state)
+			end),
+		}
+
+		layers[player] = state
+		return state
+	end
+
+	local function findCharacterAnchor(character: Model): BasePart?
+		local head = character:FindFirstChild("Head")
+		if head and head:IsA("BasePart") then
+			return head
+		end
+
+		local root = character:FindFirstChild("HumanoidRootPart")
+		if root and root:IsA("BasePart") then
+			return root
+		end
+
+		if character.PrimaryPart then
+			return character.PrimaryPart
+		end
+
+		for _, descendant in ipairs(character:GetDescendants()) do
+			if descendant:IsA("BasePart") then
+				return descendant
+			end
+		end
+
+		return nil
+	end
+
+	local function getLayer(player: Player, character: Model, anchor: BasePart)
+		local existing = layers[player]
+
+		if existing
+			and existing.Alive
+			and existing.Character == character
+			and existing.Billboard.Parent then
+			if existing.Anchor ~= anchor then
+				existing.Anchor = anchor
+				existing.Billboard.Adornee = anchor
+			end
+			return existing
+		end
+
+		if existing then
+			destroyLayer(existing)
+		end
+
+		return createLayer(player, character, anchor)
+	end
+
+	local function removeBubble(state, bubble, animate: boolean)
+		if not state.Alive or bubble.Removing then
+			return
+		end
+
+		bubble.Removing = true
+
+		for _, tween in ipairs({
+			bubble.RimSweepTween,
+			bubble.GlowBreathTween,
+			bubble.RimBreathTween,
+		}) do
+			if tween then
+				tween:Cancel()
+			end
+		end
+
+		if animate and bubble.Card.Parent then
+			local exitInfo = TweenInfo.new(
+				Animation.ExitDuration,
+				Enum.EasingStyle.Quad,
+				Enum.EasingDirection.In
+			)
+
+			TweenService:Create(bubble.Shell, exitInfo, {
+				Rotation = Animation.ExitAngle,
+				Position = UDim2.new(0.5, 0, 0, -12),
+			}):Play()
+
+			TweenService:Create(bubble.Card, exitInfo, {
+				BackgroundTransparency = 1,
+			}):Play()
+
+			TweenService:Create(bubble.Tail, exitInfo, {
+				BackgroundTransparency = 1,
+			}):Play()
+
+			TweenService:Create(bubble.TailRim, exitInfo, {
+				Transparency = 1,
+			}):Play()
+
+			TweenService:Create(bubble.TailGlow, exitInfo, {
+				Transparency = 1,
+			}):Play()
+
+			TweenService:Create(bubble.Rim, exitInfo, {
+				Transparency = 1,
+			}):Play()
+
+			TweenService:Create(bubble.Glow, exitInfo, {
+				Transparency = 1,
+			}):Play()
+
+			TweenService:Create(bubble.Shadow, exitInfo, {
+				BackgroundTransparency = 1,
+			}):Play()
+
+			for _, label in ipairs(bubble.Labels) do
+				TweenService:Create(label, exitInfo, {
+					TextTransparency = 1,
+				}):Play()
+			end
+		end
+
+		local delaySeconds = if animate then Animation.ExitDuration else 0
+		task.delay(delaySeconds, function()
+			if bubble.Slot and bubble.Slot.Parent then
+				bubble.Slot:Destroy()
+			end
+
+			if not state.Alive then
+				return
+			end
+
+			removeBubbleRecord(state, bubble)
+			refreshLayer(state)
+		end)
+	end
+
+
+	local function scheduleGroupExpiration(state, group, holdDuration: number)
+		group.ExpiryToken += 1
+		local token = group.ExpiryToken
+
+		task.delay(holdDuration, function()
+			if not state.Alive or not group.Frame.Parent then
+				return
+			end
+			if group.ExpiryToken ~= token then
+				return
+			end
+
+			-- Expire the conversation burst as one unit. A later message increments
+			-- the token and refreshes the whole group, so earlier rows do not vanish
+			-- while the player is still building the same thought.
+			local snapshot = table.clone(group.Bubbles)
+			for _, bubble in ipairs(snapshot) do
+				if not bubble.Removing then
+					removeBubble(state, bubble, true)
+				end
+			end
+		end)
+	end
+
+	local function createBubble(state, messageText: string)
+		if not state.Alive then
+			return
+		end
+
+		local displayText = limitDisplayText(messageText)
+		local glyphLayout, width, height = layoutMessage(displayText)
+		if #glyphLayout == 0 then
+			return
+		end
+
+		-- Keep the per-player GUI count bounded. Oldest messages are removed first.
+		while #state.Bubbles &gt;= Limits.MaxBubblesPerPlayer do
+			local oldest = state.Bubbles[1]
+			oldest.Removing = true
+			if oldest.Slot then
+				oldest.Slot:Destroy()
+			end
+			removeBubbleRecord(state, oldest)
+		end
+
+		local now = os.clock()
+		local group = state.Groups[#state.Groups]
+		local connectionWindow = Animation.ConnectionWindow or 15.0
+		if not group or (now - group.LastMessageAt) &gt; connectionWindow then
+			group = createMessageGroup(state)
+		end
+		group.LastMessageAt = now
+
+		local slot = Instance.new("Frame")
+		slot.Name = "BubbleSlot"
+		slot.BackgroundTransparency = 1
+		slot.BorderSizePixel = 0
+		local tailSize = Appearance.TailSize or 15
+		local tailDepth = Appearance.TailVisibleDepth or 11
+		local assemblyHeight = height + tailDepth + 2
+
+		slot.Size = UDim2.fromOffset(width, assemblyHeight)
+		slot.ClipsDescendants = false
+		slot.Parent = group.Content
+		slot.LayoutOrder = #group.Bubbles + 1
+
+		-- The assembly rotates as one piece so the tail swings with the card.
+		local shell = Instance.new("Frame")
+		shell.Name = "BubbleAssembly"
+		shell.AnchorPoint = Vector2.new(0.5, 0)
+		shell.Position = UDim2.new(0.5, 0, 0, 5)
+		shell.Size = UDim2.fromOffset(width - 8, assemblyHeight)
+		shell.BackgroundTransparency = 1
+		shell.BorderSizePixel = 0
+		shell.ClipsDescendants = false
+		shell.Rotation = Animation.SwingStartAngle
+		shell.ZIndex = 1
+		shell.Parent = slot
+
+		local shadow = Instance.new("Frame")
+		shadow.Name = "Shadow"
+		shadow.AnchorPoint = Vector2.new(0.5, 0)
+		shadow.Position = UDim2.new(0.5, 0, 0, 4)
+		shadow.Size = UDim2.fromOffset(width - 8, height)
+		shadow.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+		shadow.BackgroundTransparency = Appearance.ShadowTransparency
+		shadow.BorderSizePixel = 0
+		shadow.ZIndex = 1
+		shadow.Parent = shell
+
+		local shadowCorner = Instance.new("UICorner")
+		shadowCorner.CornerRadius = UDim.new(0, Appearance.CornerRadius)
+		shadowCorner.Parent = shadow
+
+		local accent = getAccentColor(state.Player)
+
+		-- Render only the lower half of the rotated square. A clipping viewport
+		-- physically removes the upper half, so the tail can never read as a diamond.
+		-- The 2px overlap lets it cover the body's bottom rim and blend into the card.
+		local tailOverlap = Appearance.TailClipOverlap or 2
+		local tailClip = Instance.new("Frame")
+		tailClip.Name = "SpeechTailClip"
+		tailClip.AnchorPoint = Vector2.new(0.5, 0)
+		tailClip.Position = UDim2.new(0.5, 0, 0, height - tailOverlap)
+		tailClip.Size = UDim2.fromOffset(tailSize * 2, tailDepth + tailOverlap)
+		tailClip.BackgroundTransparency = 1
+		tailClip.BorderSizePixel = 0
+		tailClip.ClipsDescendants = true
+		tailClip.ZIndex = 4
+		tailClip.Parent = shell
+
+		local tail = Instance.new("Frame")
+		tail.Name = "SpeechTail"
+		tail.AnchorPoint = Vector2.new(0.5, 0.5)
+		tail.Position = UDim2.new(0.5, 0, 0, tailOverlap)
+		tail.Size = UDim2.fromOffset(tailSize, tailSize)
+		tail.Rotation = 45
+		tail.BackgroundColor3 = Appearance.BackgroundBottom
+		tail.BackgroundTransparency = 0
+		tail.BorderSizePixel = 0
+		tail.ZIndex = 4
+		tail.Parent = tailClip
+
+		local tailCorner = Instance.new("UICorner")
+		tailCorner.CornerRadius = UDim.new(0, 2)
+		tailCorner.Parent = tail
+
+		local tailGlow = Instance.new("UIStroke")
+		tailGlow.Name = "TailGlow"
+		tailGlow.Color = accent
+		tailGlow.Thickness = Appearance.GlowThickness
+		tailGlow.Transparency = 0.96
+		tailGlow.Parent = tail
+
+		local tailRim = Instance.new("UIStroke")
+		tailRim.Name = "TailRim"
+		tailRim.Color = accent
+		tailRim.Thickness = Appearance.RimThickness
+		tailRim.Transparency = 0.60
+		tailRim.Parent = tail
+
+		local card = Instance.new("Frame")
+		card.Name = "BubbleCard"
+		card.AnchorPoint = Vector2.new(0.5, 0)
+		card.Position = UDim2.new(0.5, 0, 0, 0)
+		card.Size = UDim2.fromOffset(width - 8, height)
+		card.BackgroundColor3 = Appearance.BackgroundBottom
+		card.BackgroundTransparency = 0.08
+		card.BorderSizePixel = 0
+		card.ClipsDescendants = true
+		card.Rotation = 0
+		card.ZIndex = 3
+		card.Parent = shell
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, Appearance.CornerRadius)
+		corner.Parent = card
+
+		local gradient = Instance.new("UIGradient")
+		gradient.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Appearance.BackgroundTop),
+			ColorSequenceKeypoint.new(1, Appearance.BackgroundBottom),
+		})
+		gradient.Rotation = 90
+		gradient.Parent = card
+
+		local glow = Instance.new("UIStroke")
+		glow.Name = "AccentGlow"
+		glow.Color = accent
+		glow.Thickness = Appearance.GlowThickness
+		glow.Transparency = 0.96
+		glow.Parent = card
+
+		local rim = Instance.new("UIStroke")
+		rim.Name = "AccentRim"
+		rim.Color = accent
+		rim.Thickness = Appearance.RimThickness
+		rim.Transparency = 0.60
+		rim.Parent = card
+
+		-- A narrow luminous band travels around the rim after the swing settles.
+		-- The base rim remains visible underneath it throughout the effect.
+		local rimRunner = Instance.new("UIStroke")
+		rimRunner.Name = "TravelingRimLight"
+		rimRunner.Color = accent
+		rimRunner.Thickness = Appearance.RimThickness + 1.15
+		rimRunner.Transparency = 0
+		rimRunner.Parent = card
+
+		local rimRunnerGradient = Instance.new("UIGradient")
+		rimRunnerGradient.Name = "TravelingLightGradient"
+		rimRunnerGradient.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, accent),
+			ColorSequenceKeypoint.new(0.5, Color3.new(1, 1, 1)),
+			ColorSequenceKeypoint.new(1, accent),
+		})
+		rimRunnerGradient.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1),
+			NumberSequenceKeypoint.new(0.43, 1),
+			NumberSequenceKeypoint.new(0.5, 0.02),
+			NumberSequenceKeypoint.new(0.57, 1),
+			NumberSequenceKeypoint.new(1, 1),
+		})
+		rimRunnerGradient.Rotation = 0
+		rimRunnerGradient.Parent = rimRunner
+
+		local highlight = Instance.new("Frame")
+		highlight.Name = "TopHighlight"
+		highlight.Position = UDim2.fromOffset(15, 1)
+		highlight.Size = UDim2.new(1, -30, 0, 1)
+		highlight.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+		highlight.BackgroundTransparency = 0.90
+		highlight.BorderSizePixel = 0
+		highlight.ZIndex = 3
+		highlight.Parent = card
+
+		local separator = Instance.new("Frame")
+		separator.Name = "ConnectedMessageSeparator"
+		separator.AnchorPoint = Vector2.new(0.5, 0)
+		separator.Position = UDim2.new(0.5, 0, 0, 0)
+		separator.Size = UDim2.new(1, -30, 0, 1)
+		separator.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+		separator.BackgroundTransparency = 0.91
+		separator.BorderSizePixel = 0
+		separator.Visible = false
+		separator.ZIndex = 4
+		separator.Parent = card
+
+		local labels = {}
+		local animationEntries = {}
+
+		for _, glyph in ipairs(glyphLayout) do
+			local targetPosition = UDim2.fromOffset(
+				glyph.X,
+				glyph.Y
+			)
+
+			local label: TextLabel? = nil
+			if glyph.Text ~= " " and glyph.Text ~= "\t" then
+				label = Instance.new("TextLabel")
+				label.Name = "Glyph"
+				label.BackgroundTransparency = 1
+				label.BorderSizePixel = 0
+				label.Position = UDim2.fromOffset(
+					targetPosition.X.Offset,
+					targetPosition.Y.Offset + Animation.LetterStartOffset
+				)
+				label.Size = UDim2.fromOffset(glyph.Width + 5, Appearance.LineHeight + 5)
+				label.FontFace = FONT_FACE
+				label.TextSize = Config.Font.Size
+				label.Text = glyph.Text
+				label.TextColor3 = Appearance.TextColor
+				label.TextTransparency = 1
+				label.TextStrokeTransparency = 1
+				label.TextXAlignment = Enum.TextXAlignment.Left
+				label.TextYAlignment = Enum.TextYAlignment.Center
+				label.TextWrapped = false
+				label.RichText = false
+				label.ZIndex = 5
+				label.Parent = card
+				table.insert(labels, label)
+			end
+
+			table.insert(animationEntries, {
+				Label = label,
+				TargetPosition = targetPosition,
+			})
+		end
+
+		local bubble = {
+			Slot = slot,
+			Shell = shell,
+			Card = card,
+			Tail = tail,
+			TailClip = tailClip,
+			TailRim = tailRim,
+			TailGlow = tailGlow,
+			Shadow = shadow,
+			Glow = glow,
+			Rim = rim,
+			RimRunner = rimRunner,
+			RimRunnerGradient = rimRunnerGradient,
+			RimSweepTween = nil,
+			GlowBreathTween = nil,
+			RimBreathTween = nil,
+			Labels = labels,
+			Separator = separator,
+			Width = width,
+			BodyHeight = height,
+			AssemblyHeight = assemblyHeight,
+			Height = assemblyHeight,
+			Group = group,
+			Removing = false,
+		}
+
+		table.insert(state.Bubbles, bubble)
+		table.insert(group.Bubbles, bubble)
+		updateGroupVisuals(group)
+		refreshLayer(state)
+
+		-- SIGNATURE ENTRANCE - PARALLEL, NOT SERIAL
+		-- The swing, traveling rim light, and character reveal all begin together.
+		-- This keeps the visual identity while making the message readable immediately.
+		local swingInfo = TweenInfo.new(
+			Animation.SwingDuration,
+			Animation.SwingEasingStyle,
+			Animation.SwingEasingDirection
+		)
+
+		local swingTween = TweenService:Create(shell, swingInfo, {
+			Rotation = 0,
+			Position = UDim2.new(0.5, 0, 0, 0),
+		})
+
+		local groupedAtCreation = #group.Bubbles &gt; 1
+		TweenService:Create(card, swingInfo, {
+			BackgroundTransparency = if groupedAtCreation then 1 else 0.04,
+		}):Play()
+
+		-- Bring the accent rim to life during the swing.
+		TweenService:Create(glow, TweenInfo.new(
+			Animation.GlowFadeDuration,
+			Enum.EasingStyle.Quad,
+			Enum.EasingDirection.Out
+		), {
+			Transparency = if groupedAtCreation then 1 else Appearance.GlowTransparency,
+		}):Play()
+
+		TweenService:Create(rim, TweenInfo.new(
+			Animation.RimFadeDuration,
+			Enum.EasingStyle.Quad,
+			Enum.EasingDirection.Out
+		), {
+			Transparency = if groupedAtCreation then 1 else Appearance.RimTransparency,
+		}):Play()
+
+		TweenService:Create(tailGlow, TweenInfo.new(
+			Animation.GlowFadeDuration,
+			Enum.EasingStyle.Quad,
+			Enum.EasingDirection.Out
+		), {
+			Transparency = Appearance.GlowTransparency,
+		}):Play()
+
+		TweenService:Create(tailRim, TweenInfo.new(
+			Animation.RimFadeDuration,
+			Enum.EasingStyle.Quad,
+			Enum.EasingDirection.Out
+		), {
+			Transparency = Appearance.RimTransparency,
+		}):Play()
+
+		-- The traveling glint starts immediately alongside the swing.
+		local individualSweepTween: Tween? = nil
+		if not groupedAtCreation then
+			rimRunner.Enabled = true
+			rimRunnerGradient.Rotation = 0
+			individualSweepTween = TweenService:Create(
+				rimRunnerGradient,
+				TweenInfo.new(
+					Animation.RimSweepDuration,
+					Enum.EasingStyle.Linear,
+					Enum.EasingDirection.Out
+				),
+				{ Rotation = 360 }
+			)
+			bubble.RimSweepTween = individualSweepTween
+			individualSweepTween:Play()
+		else
+			rimRunner.Enabled = false
+		end
+
+		-- Reveal begins at once. Long messages automatically use tighter staggering.
+		local graphemeEntries = #animationEntries
+		local letterStagger = math.clamp(
+			(Animation.LetterStagger or 0.007)
+				- math.max(0, graphemeEntries - 20)
+					* (Animation.LetterStaggerReductionPerGrapheme or 0.000024),
+			(Animation.LetterStaggerMin or 0.0042),
+			(Animation.LetterStagger or 0.007)
+		)
+
+		task.spawn(function()
+			local letterInfo = TweenInfo.new(
+				Animation.LetterDuration,
+				Enum.EasingStyle.Quint,
+				Enum.EasingDirection.Out
+			)
+
+			-- Schedule each glyph against one clock instead of waiting once per glyph.
+			-- Roblox task.wait resumes on Heartbeat, so this lets overdue glyphs catch
+			-- up together rather than accidentally adding a full frame per character.
+			local revealStart = os.clock()
+			for index, entry in ipairs(animationEntries) do
+				if bubble.Removing or not card.Parent then
+					break
+				end
+
+				local revealAt = revealStart + (index - 1) * letterStagger
+				local waitTime = revealAt - os.clock()
+				if waitTime &gt; 0 then
+					task.wait(waitTime)
+				end
+
+				if bubble.Removing or not card.Parent then
+					break
+				end
+
+				local label = entry.Label
+				if label and label.Parent then
+					TweenService:Create(label, letterInfo, {
+						Position = entry.TargetPosition,
+						TextTransparency = 0,
+					}):Play()
+				end
+			end
+		end)
+
+		-- Swing concurrently with both the text reveal and rim sweep.
+		swingTween:Play()
+
+		-- After the rim glint finishes, settle into a restrained breathing effect.
+		if individualSweepTween then
+			task.spawn(function()
+				local sweepState = individualSweepTween.Completed:Wait()
+				if sweepState ~= Enum.PlaybackState.Completed
+					or bubble.Removing
+					or not card.Parent
+				then
+					return
+				end
+
+				-- A second message may have joined while the glint was running.
+				if #group.Bubbles &gt; 1 then
+					if rimRunner.Parent then
+						rimRunner.Enabled = false
+					end
+					return
+				end
+
+				if rimRunner.Parent then
+					rimRunner.Enabled = false
+				end
+
+				local breathingInfo = TweenInfo.new(
+					Animation.BreathingDuration,
+					Enum.EasingStyle.Sine,
+					Enum.EasingDirection.InOut,
+					-1,
+					true
+				)
+
+				bubble.GlowBreathTween = TweenService:Create(glow, breathingInfo, {
+					Transparency = Animation.BreathingGlowTransparency,
+				})
+				bubble.RimBreathTween = TweenService:Create(rim, breathingInfo, {
+					Transparency = Animation.BreathingRimTransparency,
+				})
+
+				bubble.GlowBreathTween:Play()
+				bubble.RimBreathTween:Play()
+			end)
+		end
+
+		local graphemeCount = #getGraphemes(displayText)
+		local messageLifetime = math.clamp(
+			Config.Limits.BaseBubbleLifetime + graphemeCount * Config.Limits.LifetimePerGrapheme,
+			Config.Limits.BaseBubbleLifetime,
+			Config.Limits.MaxBubbleLifetime
+		)
+		local groupHold = math.max(Animation.ConnectionWindow, messageLifetime)
+		scheduleGroupExpiration(state, group, groupHold)
+	end
+
+	local function handleMessage(message: TextChatMessage)
+		-- System messages and messages without a player TextSource are not bubbles.
+		if not message.TextSource then
+			return
+		end
+
+		-- MessageReceived normally provides the final server-processed result.
+		if message.Status ~= Enum.TextChatMessageStatus.Success then
+			return
+		end
+
+		-- TextChatMessage.Text is already filtered for the receiving user.
+		local messageText = message.Text
+		if typeof(messageText) ~= "string" or not messageText:match("%S") then
+			return
+		end
+
+		local player = Players:GetPlayerByUserId(message.TextSource.UserId)
+		if not player then
+			return
+		end
+
+		local character = player.Character
+		if not character then
+			return
+		end
+
+		local anchor = findCharacterAnchor(character)
+		if not anchor then
+			local head = character:WaitForChild("Head", Limits.HeadWaitSeconds)
+			if head and head:IsA("BasePart") then
+				anchor = head
+			else
+				local root = character:FindFirstChild("HumanoidRootPart")
+				if root and root:IsA("BasePart") then
+					anchor = root
+				end
+			end
+		end
+
+		if not anchor or player.Character ~= character then
+			return
+		end
+
+		local state = getLayer(player, character, anchor)
+		createBubble(state, messageText)
+	end
+
+	local function watchPlayer(player: Player)
+		local connections = {}
+		table.insert(connections, player.CharacterAdded:Connect(function(character)
+			attachIdentityForCharacter(player, character)
+		end))
+		table.insert(connections, player.CharacterRemoving:Connect(function(character)
+			local state = layers[player]
+			if state and state.Character == character then
+				destroyLayer(state)
+			end
+			local identityState = identityLayers[player]
+			if identityState and identityState.Character == character then
+				destroyIdentityLayer(identityState)
+			end
+		end))
+		playerConnections[player] = connections
+		if player.Character then
+			attachIdentityForCharacter(player, player.Character)
+		end
+	end
+
+	for _, player in Players:GetPlayers() do
+		watchPlayer(player)
+	end
+	Players.PlayerAdded:Connect(watchPlayer)
+
+	Players.PlayerRemoving:Connect(function(player)
+		local state = layers[player]
+		if state then
+			destroyLayer(state)
+		end
+		local identityState = identityLayers[player]
+		if identityState then
+			destroyIdentityLayer(identityState)
+		end
+		local connections = playerConnections[player]
+		if connections then
+			for _, connection in ipairs(connections) do
+				connection:Disconnect()
+			end
+			playerConnections[player] = nil
+		end
+	end)
+
+	-- Update the local player's preferred input badge and typing presence.
+	startDeviceDetection()
+	startTypingDetection()
+	startPresenceDetection()
+	createIdentitySettings()
+
+	-- A single low-frequency distance updater fades identity plates without a per-player loop.
+	local fadeAccumulator = 0
+	RunService.Heartbeat:Connect(function(deltaTime)
+		fadeAccumulator += deltaTime
+		if fadeAccumulator &lt; IdentityConfig.DistanceFadeUpdateInterval then
+			return
+		end
+		fadeAccumulator = 0
+		local camera = workspace.CurrentCamera
+		if not camera then
+			return
+		end
+		local cameraPosition = camera.CFrame.Position
+		for _, state in pairs(identityLayers) do
+			if state.Alive and state.Anchor and state.Anchor.Parent then
+				local distance = (cameraPosition - state.Anchor.Position).Magnitude
+				local alpha = math.clamp(
+					(distance - IdentityConfig.DistanceFadeStart)
+					/ math.max(1, IdentityConfig.DistanceFadeEnd - IdentityConfig.DistanceFadeStart),
+					0,
+					1
+				)
+				if math.abs(alpha - state.LastDistanceTransparency) &gt; 0.025 then
+					state.LastDistanceTransparency = alpha
+					state.Canvas.GroupTransparency = alpha
+				end
+				state.Billboard.Enabled = distance &lt; IdentityConfig.DistanceFadeEnd + 2
+			end
+		end
+	end)
+
+	TextChatService.MessageReceived:Connect(function(message)
+		task.spawn(function()
+			local success, errorMessage = pcall(handleMessage, message)
+			if not success then
+				context:Warn("Could not render a message: " .. tostring(errorMessage))
+			end
+		end)
+	end)
+
+	context:Log("Identity plate, metadata, typing, Sleepy/Spectral presence, and overhead chat initialized.")
+end
+
+return Module
+</ProtectedString></Properties></Item></Item><Item class="Folder" referent="RBX00000005"><Properties><string name="Name">ServerModules</string></Properties><Item class="ModuleScript" referent="RBX00000004"><Properties><string name="Name">OverheadIdentityServer</string><ProtectedString name="Source">-- DUSKY SERVER MODULE PROXY
+-- The implementation is stored in ServerScriptService.
+
+local ServerScriptService = game:GetService("ServerScriptService")
+local privateRoot = ServerScriptService:WaitForChild("DuskyServerPrivate")
+local privateModules = privateRoot:WaitForChild("ServerModules")
+
+local target = privateModules:WaitForChild("OverheadIdentityServer")
+return require(target)
+</ProtectedString></Properties></Item></Item><Item class="Folder" referent="RBX00000009"><Properties><string name="Name">Shared</string></Properties><Item class="ModuleScript" referent="RBX00000006"><Properties><string name="Name">DuskyConfig</string><ProtectedString name="Source">--!strict
+-- DUSKY framework configuration.
+
+local RunService = game:GetService("RunService")
+-- Add new client/server ModuleScripts to the corresponding bootstrap manifest.
+
+local Config = {
+    Name = "DUSKY",
+    Version = "1.2.0",
+    DebugMode = false,
+
+    Branding = {
+        -- Both bootstraps read this shared branding definition.
+        -- Studio displays the ASCII cat; published games use a compact text banner.
+        -- DUSKY CAT BANNER v1
+        Banner = "\n" .. [=[
+    /\_/\
+   ( o.o )
+    &gt; ^ &lt;
+   /|   |\
+  (_|   |_)
+  
+  D U S K Y
+]=],
+    },
+
+    Diagnostics = {
+        Enabled = true,
+        CaptureRuntimeErrors = true,
+        ShowTracebacks = false,
+        PrintBanner = true,
+        PrintSummary = true,
+    },
+
+    Modules = {
+        OverheadIdentity = true,
+        Footsteps = true,
+
+        Notifications = true,
+    },
+
+    -- Marker-driven footsteps. Add your own uploaded/licensed audio IDs below.
+    -- Leave a surface array empty to fall back to Default (or remain silent).
+    Footsteps = {
+        Enabled = true,
+        MarkerName = "Footstep",
+        SurfaceAttributeName = "DuskyFootstepSurface",
+        DebugMarkers = false,
+
+        CharacterWaitTimeout = 10,
+        MinimumHorizontalSpeed = 1.0,
+        MinimumStepInterval = 0.09,
+        RaycastUpOffset = 0.35,
+        RaycastDownDistance = 2.5,
+        MaximumGroundDistance = 1.65,
+        RespectCanCollide = true,
+        MaximumConcurrentSoundsPerCharacter = 8,
+
+        Audio = {
+            Volume = 0.55,
+            VolumeVariation = 0.08,
+            SpeedVolumeMultiplier = 0.28,
+            PlaybackSpeedMinimum = 0.96,
+            PlaybackSpeedMaximum = 1.04,
+            RollOffMinDistance = 4,
+            RollOffMaxDistance = 38,
+            CleanupAfterSeconds = 8,
+        },
+
+        -- A marker parameter can also be used to select the foot:
+        -- Footstep / Left and Footstep / Right. If omitted, sides alternate.
+        MaterialGroups = {
+            Concrete = { "Concrete", "Asphalt", "Brick", "Pavement", "Cobblestone" },
+            Grass = { "Grass", "LeafyGrass" },
+            Wood = { "Wood", "WoodPlanks" },
+            Metal = { "Metal", "DiamondPlate", "CorrodedMetal", "Foil" },
+            Sand = { "Sand" },
+            Snow = { "Snow" },
+            Ice = { "Ice", "Glacier" },
+            Stone = { "Rock", "Slate", "Granite", "Marble", "Limestone", "Sandstone", "Basalt", "CrackedLava" },
+            Dirt = { "Ground", "Mud" },
+            Fabric = { "Fabric" },
+            Carpet = { "Carpet" },
+            Glass = { "Glass" },
+            Water = { "Water" },
+        },
+
+        -- Paste IDs as numbers or strings such as "rbxassetid://123456789".
+        -- Use 3-8 different recordings per surface for a natural, non-repeating result.
+        -- These arrays contain Roblox asset IDs; verify asset permissions before reuse.
+        SoundBank = {
+            -- Fallback surface (used when a material has no dedicated group)
+            Default = {
+                87061775498714, -- Concrete Footstep (IDogeffI)
+                112000835797556, -- Black Laboratory concrete 7
+                104345504554799, -- Black Laboratory concrete 1
+                70639393862430, -- Black Laboratory concrete 2
+                96955798612091, -- Black Laboratory concrete 4
+                78982375383648, -- Black Laboratory concrete 6
+            },
+            Concrete = {
+                104345504554799, -- Black Laboratory concrete 1
+                70639393862430, -- Black Laboratory concrete 2
+                108290664490396, -- Black Laboratory concrete 3
+                96955798612091, -- Black Laboratory concrete 4
+                120195545352847, -- Black Laboratory concrete 5
+                78982375383648, -- Black Laboratory concrete 6
+            },
+            Grass = {
+                73076319380473, -- Black Laboratory grass 1
+                112985133441607, -- Black Laboratory grass 2
+                115438917666178, -- Black Laboratory grass 3
+                100787344013219, -- Black Laboratory grass 4
+                92061301674605, -- Black Laboratory grass 5
+                92614595247225, -- Black Laboratory grass 7
+            },
+            Wood = {
+                136507037003210, -- Black Laboratory wood plank 1
+                95897689644876, -- Black Laboratory wood plank 2
+                86757586209661, -- Black Laboratory wood plank 3
+                85890435849962, -- Black Laboratory wood plank 4
+                102979601052590, -- Black Laboratory wood plank 5
+                137526436035209, -- Black Laboratory wood 5
+            },
+            Metal = {
+                114246762368685, -- Black Laboratory metal 3
+                132729689652587, -- Black Laboratory metal 4
+                113703432248314, -- Black Laboratory metal 6
+                139723537411614, -- SCP:CB Metal Footstep 8 (CC BY-SA 3.0)
+                131518389717524, -- SCP:CB Metal Footstep 7 (CC BY-SA 3.0)
+            },
+            Sand = {
+                98912102275037, -- Sand Footstep
+                75761627743979, -- Black Laboratory sand 3
+                138625015049881, -- Black Laboratory sand 4
+                129660775769813, -- Black Laboratory sand 5
+                133266114465637, -- Black Laboratory sand 7
+            },
+            Snow = {
+                96692894596329, -- Snow Footstep 1
+                128551000876862, -- Snow Footstep 2
+                104023118530628, -- Snow Footstep 3
+                75297687214064, -- Snow Footstep 4
+                123155171379155, -- Snow Footstep 5
+            },
+            Ice = {
+                107494638156040, -- Ice Footstep
+                110543611091180, -- ice footstep 1
+                83162631966899, -- ice footstep 2
+                111579876699567, -- ice footstep 3
+                72297337649619, -- ice footstep 4
+            },
+            Stone = {
+                133325104274958, -- Stone Footstep 1 (SFX)
+                93803555891980, -- Stone Footstep 2 (SFX)
+                85682518019906, -- Stone Footstep 3 (SFX)
+                80346333847986, -- Stone Footstep 4 (SFX)
+                140594308250996, -- Stone Footstep 5 (SFX)
+                82615619091463, -- Stone Footstep 6 (SFX)
+            },
+            Dirt = {
+                82405282985167, -- Black Laboratory dirt 2
+                76097549017072, -- Black Laboratory dirt 4
+                103802567297371, -- Black Laboratory dirt 5
+                83191980763392, -- Black Laboratory dirt 6
+                135486775506797, -- Black Laboratory dirt 7
+            },
+            Fabric = {
+                109391600582368, -- fabric footstep 1
+                73354763757893, -- fabric footstep 2
+                84698033467698, -- fabric footstep 3
+                74522335342989, -- fabric footstep 4
+                121968170493575, -- footstep_fabric
+            },
+            Carpet = {
+                91882016473062, -- Carpet Footstep 1
+                111131620367547, -- Carpet Footstep 2
+                73343053773763, -- Carpet Footstep 3
+                123224557798023, -- Carpet Footstep 4
+                92103616531947, -- Carpet Footstep 5
+                77619756895899, -- Carpet Footstep 7
+            },
+            Glass = {
+                122856484413294, -- Glass Footstep 1
+                103187868441325, -- Glass Footstep 2
+                91565595598204, -- Glass Footstep 3
+                133734219918156, -- Footstep (glass)
+            },
+            Water = {
+                127535679679925, -- Water Footstep 1
+                131880769929031, -- Water Footstep 2
+                96891952448950, -- Water Footstep 3
+                103863982209862, -- footstep_water 1
+                115018079861770, -- footstep_water 2
+                95647321550529, -- footstep_water 3
+            },
+        },
+    },
+    -- Client-side toast notifications and Studio-only preview panel.
+    Notifications = {
+        Enabled = true,
+        DefaultDuration = 4.5,
+        MaxVisible = 4,
+        MaxQueued = 12,
+        MaxMessageCharacters = 180,
+        DeveloperPanel = {
+            Enabled = true,
+            StudioOnly = true,
+            ToggleKey = "F7",
+        },
+    },
+
+}
+
+-- The in-game F9 console renders with a proportional font, so the FIGlet
+-- wordmark only aligns in Studio's output window. Live games get a
+-- compact banner whose single-line segments cannot be misaligned.
+if not RunService:IsStudio() then
+    Config.Branding.Banner = "\n"
+        .. "═══════════════════════════════\n"
+        .. "  DUSKY  ·  v" .. Config.Version .. "\n"
+        .. "═══════════════════════════════"
+end
+
+return Config
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX00000007"><Properties><string name="Name">DuskyCore</string><ProtectedString name="Source">--!strict
+-- DUSKY diagnostics, module lifecycle and runtime error monitor.
+
+local Core = {}
+Core.__index = Core
+
+local function firstLine(message: string): string
+    local line = string.match(message, "([^\r\n]+)") or message
+    if #line &gt; 240 then
+        line = string.sub(line, 1, 237) .. "..."
+    end
+    return line
+end
+
+local function tracebackHandler(err: any): string
+    return debug.traceback(tostring(err), 2)
+end
+
+function Core.new(side: string, config: any)
+    local self = setmetatable({}, Core)
+    self.Side = string.upper(side)
+    self.Config = config or {}
+    self.Records = {}
+    self.RuntimeErrorCount = 0
+    self.StartedCount = 0
+    self.DisabledCount = 0
+    self.FailedCount = 0
+    self._connections = {}
+    self._reportedRuntimeKeys = {}
+    self._activeModule = "Bootstrap"
+    return self
+end
+
+function Core:_write(level: string, message: string)
+    if self.Config.Diagnostics and self.Config.Diagnostics.Enabled == false then
+        return
+    end
+    local line = ("[DUSKY][%s][%s] %s"):format(self.Side, string.upper(level), message)
+    if level == "WARN" or level == "ERROR" or level == "FAILED" then
+        warn(line)
+    else
+        print(line)
+    end
+end
+
+function Core:Log(message: string)
+    self:_write("INFO", message)
+end
+
+function Core:Warn(message: string)
+    self:_write("WARN", message)
+end
+
+function Core:Error(message: string)
+    self:_write("ERROR", message)
+end
+
+function Core:ReportRuntimeError(sourceName: string, message: string, stackTrace: string?)
+    self.RuntimeErrorCount += 1
+    self:_write("ERROR", ("Runtime error in %s: %s"):format(sourceName, firstLine(message)))
+
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local duskyFolder = ReplicatedStorage:FindFirstChild("Dusky")
+    if duskyFolder then
+        local attributeName = if self.Side == "CLIENT" then "ClientRuntimeErrors" else "ServerRuntimeErrors"
+        duskyFolder:SetAttribute(attributeName, self.RuntimeErrorCount)
+    end
+
+    local diagnostics = self.Config.Diagnostics or {}
+    if (diagnostics.ShowTracebacks or self.Config.DebugMode == true) and stackTrace then
+        print(("[DUSKY][%s][TRACEBACK][%s]\n%s"):format(self.Side, sourceName, stackTrace))
+    end
+end
+
+function Core:AttachRuntimeMonitor()
+    local diagnostics = self.Config.Diagnostics or {}
+    if diagnostics.CaptureRuntimeErrors == false then
+        self:Log("Runtime error monitoring disabled by configuration.")
+        return
+    end
+
+    if self.Side == "CLIENT" then
+        local ok, connectionOrError = pcall(function()
+            local LogService = game:GetService("LogService")
+            return LogService.MessageOut:Connect(function(message: string, messageType: Enum.MessageType)
+                if messageType ~= Enum.MessageType.MessageError then
+                    return
+                end
+                if string.sub(message, 1, 7) == "[DUSKY]" then
+                    return
+                end
+                self:ReportRuntimeError("Client runtime", message, nil)
+            end)
+        end)
+        if ok and connectionOrError then
+            table.insert(self._connections, connectionOrError)
+        else
+            self:Warn("Could not attach client runtime error monitor: " .. tostring(connectionOrError))
+        end
+    else
+        local ok, connectionOrError = pcall(function()
+            local ScriptContext = game:GetService("ScriptContext")
+            return ScriptContext.Error:Connect(function(message: string, stackTrace: string, sourceScript: Instance)
+                local sourceName = "Unknown script"
+                if sourceScript then
+                    sourceName = sourceScript:GetFullName()
+                end
+                self:ReportRuntimeError(sourceName, message, stackTrace)
+            end)
+        end)
+        if ok and connectionOrError then
+            table.insert(self._connections, connectionOrError)
+        else
+            self:Warn("Could not attach server runtime error monitor: " .. tostring(connectionOrError))
+        end
+    end
+end
+
+function Core:_makeModuleContext(moduleName: string)
+    local core = self
+    local context = {
+        Side = self.Side,
+        ModuleName = moduleName,
+    }
+
+    function context:Log(message: string)
+        core:_write("INFO", ("[%s] %s"):format(moduleName, message))
+    end
+
+    function context:Warn(message: string)
+        core:_write("WARN", ("[%s] %s"):format(moduleName, message))
+    end
+
+    function context:Error(message: string)
+        core:ReportRuntimeError(moduleName, message, nil)
+    end
+
+    function context:Protect(label: string, callback: (...any) -&gt; ...any, ...: any)
+        local args = table.pack(...)
+        local results = table.pack(xpcall(function()
+            return callback(table.unpack(args, 1, args.n))
+        end, tracebackHandler))
+        if not results[1] then
+            core:ReportRuntimeError(moduleName .. "/" .. label, tostring(results[2]), tostring(results[2]))
+        end
+        return table.unpack(results, 1, results.n)
+    end
+
+    function context:Connect(signal: RBXScriptSignal, label: string, callback: (...any) -&gt; ())
+        return signal:Connect(function(...)
+            local args = table.pack(...)
+            local ok, err = xpcall(function()
+                callback(table.unpack(args, 1, args.n))
+            end, tracebackHandler)
+            if not ok then
+                core:ReportRuntimeError(moduleName .. "/" .. label, tostring(err), tostring(err))
+            end
+        end)
+    end
+
+    function context:Spawn(label: string, callback: () -&gt; ())
+        return task.spawn(function()
+            local ok, err = xpcall(callback, tracebackHandler)
+            if not ok then
+                core:ReportRuntimeError(moduleName .. "/" .. label, tostring(err), tostring(err))
+            end
+        end)
+    end
+
+    return context
+end
+
+function Core:StartModule(
+    moduleName: string,
+    moduleScript: Instance?,
+    enabled: boolean,
+    dependencyRoot: Instance?,
+    dependencyNames: {string}?
+)
+    local startedAt = os.clock()
+    local record = {
+        Name = moduleName,
+        Status = "STARTING",
+        Duration = 0,
+        Error = nil,
+    }
+    table.insert(self.Records, record)
+
+    if not enabled then
+        record.Status = "DISABLED"
+        self.DisabledCount += 1
+        self:_write("STATUS", moduleName .. string.rep(".", math.max(2, 30 - #moduleName)) .. " DISABLED")
+        return false
+    end
+
+    if dependencyNames and #dependencyNames &gt; 0 then
+        for _, dependencyName in ipairs(dependencyNames) do
+            if not dependencyRoot or not dependencyRoot:FindFirstChild(dependencyName) then
+                record.Status = "FAILED"
+                record.Error = "Missing dependency: " .. dependencyName
+                record.Duration = os.clock() - startedAt
+                self.FailedCount += 1
+                self:_write("FAILED", moduleName .. " could not start; missing dependency " .. dependencyName)
+                return false
+            end
+        end
+    end
+
+    if not moduleScript or not moduleScript:IsA("ModuleScript") then
+        record.Status = "FAILED"
+        record.Error = "ModuleScript not found"
+        record.Duration = os.clock() - startedAt
+        self.FailedCount += 1
+        self:_write("FAILED", moduleName .. " ModuleScript was not found")
+        return false
+    end
+
+    self._activeModule = moduleName
+    local typedModuleScript = moduleScript :: ModuleScript
+    local requireOk, moduleOrError = xpcall(function()
+        return require(typedModuleScript)
+    end, tracebackHandler)
+
+    if not requireOk then
+        record.Status = "FAILED"
+        record.Error = tostring(moduleOrError)
+        record.Duration = os.clock() - startedAt
+        self.FailedCount += 1
+        self:_write("FAILED", moduleName .. " failed while requiring: " .. firstLine(tostring(moduleOrError)))
+        local diagnostics = self.Config.Diagnostics or {}
+        if diagnostics.ShowTracebacks then
+            print(("[DUSKY][%s][TRACEBACK][%s]\n%s"):format(self.Side, moduleName, tostring(moduleOrError)))
+        end
+        return false
+    end
+
+    if type(moduleOrError) ~= "table" or type(moduleOrError.Start) ~= "function" then
+        record.Status = "FAILED"
+        record.Error = "Module must return a table with a Start(context) function"
+        record.Duration = os.clock() - startedAt
+        self.FailedCount += 1
+        self:_write("FAILED", moduleName .. " must return { Start = function(context) ... end }")
+        return false
+    end
+
+    local startOk, startResult = xpcall(function()
+        return moduleOrError.Start(self:_makeModuleContext(moduleName))
+    end, tracebackHandler)
+
+    record.Duration = os.clock() - startedAt
+    if not startOk then
+        record.Status = "FAILED"
+        record.Error = tostring(startResult)
+        self.FailedCount += 1
+        self:_write("FAILED", moduleName .. " failed during startup: " .. firstLine(tostring(startResult)))
+        local diagnostics = self.Config.Diagnostics or {}
+        if diagnostics.ShowTracebacks then
+            print(("[DUSKY][%s][TRACEBACK][%s]\n%s"):format(self.Side, moduleName, tostring(startResult)))
+        end
+        return false
+    end
+
+    record.Status = "STARTED"
+    self.StartedCount += 1
+    self:_write("STATUS", ("%s%s STARTED  (%.1f ms)"):format(
+        moduleName,
+        string.rep(".", math.max(2, 30 - #moduleName)),
+        record.Duration * 1000
+    ))
+    return true
+end
+
+function Core:Finish()
+    local total = #self.Records
+    self:Log(("Modules: %d started | %d disabled | %d failed"):format(
+        self.StartedCount,
+        self.DisabledCount,
+        self.FailedCount
+    ))
+
+    if self.FailedCount == 0 then
+        self:Log(("DUSKY %s STARTED!"):format(self.Side))
+    else
+        self:Warn(("DUSKY %s STARTED WITH ISSUES (%d/%d modules failed)"):format(
+            self.Side,
+            self.FailedCount,
+            total
+        ))
+    end
+end
+
+function Core:GetReport()
+    local copy = {}
+    for index, record in ipairs(self.Records) do
+        copy[index] = table.clone(record)
+    end
+    return {
+        Side = self.Side,
+        Version = self.Config.Version or "unknown",
+        Started = self.StartedCount,
+        Disabled = self.DisabledCount,
+        Failed = self.FailedCount,
+        RuntimeErrors = self.RuntimeErrorCount,
+        Modules = copy,
+    }
+end
+
+return Core
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX00000008"><Properties><string name="Name">ModernBubbleChatConfig</string><ProtectedString name="Source">--!strict
+-- Modern Overhead Chat - shared configuration
+-- Place this ModuleScript in ReplicatedStorage and name it ModernBubbleChatConfig.
+
+local Config = {}
+
+Config.Font = {
+	-- Roblox's bundled Accanthis ADF Std family.
+	-- Font.fromName uses the family asset name without spaces.
+	FamilyName = "AccanthisADFStd",
+	Weight = Enum.FontWeight.Regular,
+	Style = Enum.FontStyle.Normal,
+	Fallback = Enum.Font.GothamMedium,
+	Size = 17,
+}
+
+Config.Appearance = {
+	BackgroundTop = Color3.fromRGB(31, 33, 42),
+	BackgroundBottom = Color3.fromRGB(12, 14, 19),
+	TextColor = Color3.fromRGB(245, 245, 249),
+
+	CornerRadius = 13,
+	PaddingX = 17,
+	PaddingY = 12,
+	LineHeight = 23,
+
+	MinWidth = 76,
+	MaxWidth = 324,
+	CanvasWidth = 360,
+	CanvasPadding = 5,
+	StackGap = 8,
+
+	-- Messages sent close together form a connected visual group.
+	ConnectedStackGap = 0,
+	ConnectedOlderTextColor = Color3.fromRGB(199, 203, 213),
+	ConnectedOlderBackgroundTransparency = 0.13,
+	ConnectedOlderRimTransparency = 0.34,
+	ConnectedOlderGlowTransparency = 0.92,
+	ConnectedOlderShadowTransparency = 0.66,
+
+	-- Small downward speech pointer, rendered behind the bubble card.
+	TailSize = 16,
+	TailVisibleDepth = 12,
+	TailClipOverlap = 2, -- lets the tail sit cleanly over the body rim
+
+	-- Space above the character's head, in studs.
+	HeightAboveHead = 4.05,
+	MaxDistance = 85,
+
+	ShadowTransparency = 0.48,
+	RimThickness = 1.35,
+	GlowThickness = 4,
+	RimTransparency = 0.12,
+	GlowTransparency = 0.80,
+}
+
+Config.Animation = {
+	-- The card rotates around its top-center anchor.
+	SwingStartAngle = -48,
+	SwingDuration = 0.38,
+	SwingEasingStyle = Enum.EasingStyle.Back,
+	SwingEasingDirection = Enum.EasingDirection.Out,
+
+	-- Messages sent within this interval join the same visual stack.
+	ConnectionWindow = 15.0, -- seconds between messages to remain in the same connected group
+
+	-- Short messages keep a little elegance; long messages accelerate.
+	LetterStagger = 0.007, -- maximum delay between graphemes
+	LetterStaggerMin = 0.0042,
+	LetterStaggerReductionPerGrapheme = 0.0000175,
+	LetterDuration = 0.12,
+	LetterStartOffset = 8,
+
+	ExitDuration = 0.25,
+	ExitAngle = 34,
+
+	RimFadeDuration = 0.30,
+	GlowFadeDuration = 0.42,
+
+	-- Signature entrance: swing, rim sweep, and reveal run together.
+	RimSweepDuration = 0.34,
+	RevealPause = 0,
+
+	-- Subtle idle breathing starts after the rim sweep.
+	BreathingDuration = 2.8,
+	BreathingGlowTransparency = 0.70,
+	BreathingRimTransparency = 0.07,
+}
+
+Config.Limits = {
+	MaxBubblesPerPlayer = 3,
+	MaxDisplayGraphemes = 180,
+	MaxLines = 8,
+	MaxBubbleLifetime = 12.0,
+	BaseBubbleLifetime = 10.0,
+	LifetimePerGrapheme = 0.018,
+	HeadWaitSeconds = 1.5,
+}
+
+Config.Identity = {
+	Enabled = true,
+	ShowUsername = false, -- optional username subtitle; disabled by default
+	ShowTeamBadge = true,
+	PlateWidth = 224,
+	PlateHeight = 43,
+	PlateCanvasHeight = 76,
+	PlateHeightAboveHead = 2.55,
+	PlateCornerRadius = 11,
+	PlateBackgroundTop = Color3.fromRGB(27, 29, 37),
+	PlateBackgroundBottom = Color3.fromRGB(12, 14, 19),
+	PlateTextColor = Color3.fromRGB(246, 246, 250),
+	SecondaryTextColor = Color3.fromRGB(153, 157, 170),
+	PlateNameSize = 18,
+	PlateMetaSize = 9,
+	PlateRimThickness = 1.15,
+	PlateGlowThickness = 3.5,
+	TypingHeight = 24,
+	TypingWidth = 62,
+	TypingDotSize = 15,
+	TypingDotDuration = 0.62,
+	TypingDebounce = 0.40,
+	TypingHeartbeat = 3.0, -- refresh the server timeout while the chat input remains focused
+	TypingServerTimeout = 7.0,
+	DistanceFadeStart = 45,
+	DistanceFadeEnd = 75,
+	DistanceFadeUpdateInterval = 0.15,
+	SettingsButtonEnabled = true,
+	Region = {
+		Enabled = true,
+		EnabledByDefault = false, -- region is opt-in
+		CountryOnly = true,
+	},
+	Device = {
+		Enabled = true,
+	},
+}
+
+Config.Presence = {
+	Enabled = true,
+	AFKTimeout = 300, -- 5 minutes in published experiences
+	StudioTestMode = true, -- automatically shortens the timer in Studio only
+	StudioTestTimeout = 15, -- seconds; set StudioTestMode=false to test the real 5-minute timer
+	PollInterval = 0.5,
+	SleepyAttribute = "ModernIdentitySleepy",
+	SpectralAttribute = "ModernIdentitySpectral",
+	SpectralMaterial = Enum.Material.ForceField,
+	SpectralOnWindowUnfocused = true,
+	Zzz = {
+		Width = 34,
+		Height = 22,
+		TextSize = 13,
+		FloatPixels = 14,
+		CycleDuration = 1.15,
+		Stagger = 0.52,
+	},
+}
+
+Config.Server = {
+	-- This replicated attribute is set by the server, never by a client RemoteEvent.
+	AccentAttribute = "ModernBubbleChatAccent",
+	DeviceAttribute = "ModernIdentityDevice",
+	RegionAttribute = "ModernIdentityRegion",
+	ShowRegionAttribute = "ModernIdentityShowRegion",
+	TypingAttribute = "ModernIdentityTyping",
+	SleepyAttribute = "ModernIdentitySleepy",
+	SpectralAttribute = "ModernIdentitySpectral",
+	RemoteName = "ModernIdentityRemote",
+
+	-- Optional server-authoritative overrides.
+	-- Example:
+	-- CustomAccentByUserId = {
+	--     [123456789] = Color3.fromRGB(255, 105, 180),
+	-- },
+	CustomAccentByUserId = {},
+}
+
+return Config
+</ProtectedString></Properties></Item></Item></Item><Item class="ModuleScript" referent="RBX00000011"><Properties><string name="Name">ModernBubbleChatConfig</string><ProtectedString name="Source">--!strict
+-- Modern Overhead Chat - shared configuration
+-- Place this ModuleScript in ReplicatedStorage and name it ModernBubbleChatConfig.
+
+local Config = {}
+
+Config.Font = {
+	-- Roblox's bundled Accanthis ADF Std family.
+	-- Font.fromName uses the family asset name without spaces.
+	FamilyName = "AccanthisADFStd",
+	Weight = Enum.FontWeight.Regular,
+	Style = Enum.FontStyle.Normal,
+	Fallback = Enum.Font.GothamMedium,
+	Size = 17,
+}
+
+Config.Appearance = {
+	BackgroundTop = Color3.fromRGB(31, 33, 42),
+	BackgroundBottom = Color3.fromRGB(12, 14, 19),
+	TextColor = Color3.fromRGB(245, 245, 249),
+
+	CornerRadius = 13,
+	PaddingX = 17,
+	PaddingY = 12,
+	LineHeight = 23,
+
+	MinWidth = 76,
+	MaxWidth = 324,
+	CanvasWidth = 360,
+	CanvasPadding = 5,
+	StackGap = 8,
+
+	-- Messages sent close together form a connected visual group.
+	ConnectedStackGap = 0,
+	ConnectedOlderTextColor = Color3.fromRGB(199, 203, 213),
+	ConnectedOlderBackgroundTransparency = 0.13,
+	ConnectedOlderRimTransparency = 0.34,
+	ConnectedOlderGlowTransparency = 0.92,
+	ConnectedOlderShadowTransparency = 0.66,
+
+	-- Small downward speech pointer, rendered behind the bubble card.
+	TailSize = 16,
+	TailVisibleDepth = 12,
+	TailClipOverlap = 2, -- lets the tail sit cleanly over the body rim
+
+	-- Space above the character's head, in studs.
+	HeightAboveHead = 4.05,
+	MaxDistance = 85,
+
+	ShadowTransparency = 0.48,
+	RimThickness = 1.35,
+	GlowThickness = 4,
+	RimTransparency = 0.12,
+	GlowTransparency = 0.80,
+}
+
+Config.Animation = {
+	-- The card rotates around its top-center anchor.
+	SwingStartAngle = -48,
+	SwingDuration = 0.38,
+	SwingEasingStyle = Enum.EasingStyle.Back,
+	SwingEasingDirection = Enum.EasingDirection.Out,
+
+	-- Messages sent within this interval join the same visual stack.
+	ConnectionWindow = 15.0, -- seconds between messages to remain in the same connected group
+
+	-- Short messages keep a little elegance; long messages accelerate.
+	LetterStagger = 0.007, -- maximum delay between graphemes
+	LetterStaggerMin = 0.0042,
+	LetterStaggerReductionPerGrapheme = 0.0000175,
+	LetterDuration = 0.12,
+	LetterStartOffset = 8,
+
+	ExitDuration = 0.25,
+	ExitAngle = 34,
+
+	RimFadeDuration = 0.30,
+	GlowFadeDuration = 0.42,
+
+	-- Signature entrance: swing, rim sweep, and reveal run together.
+	RimSweepDuration = 0.34,
+	RevealPause = 0,
+
+	-- Subtle idle breathing starts after the rim sweep.
+	BreathingDuration = 2.8,
+	BreathingGlowTransparency = 0.70,
+	BreathingRimTransparency = 0.07,
+}
+
+Config.Limits = {
+	MaxBubblesPerPlayer = 3,
+	MaxDisplayGraphemes = 180,
+	MaxLines = 8,
+	MaxBubbleLifetime = 12.0,
+	BaseBubbleLifetime = 10.0,
+	LifetimePerGrapheme = 0.018,
+	HeadWaitSeconds = 1.5,
+}
+
+Config.Identity = {
+	Enabled = true,
+	ShowUsername = false, -- optional username subtitle; disabled by default
+	ShowTeamBadge = true,
+	PlateWidth = 224,
+	PlateHeight = 43,
+	PlateCanvasHeight = 76,
+	PlateHeightAboveHead = 2.55,
+	PlateCornerRadius = 11,
+	PlateBackgroundTop = Color3.fromRGB(27, 29, 37),
+	PlateBackgroundBottom = Color3.fromRGB(12, 14, 19),
+	PlateTextColor = Color3.fromRGB(246, 246, 250),
+	SecondaryTextColor = Color3.fromRGB(153, 157, 170),
+	PlateNameSize = 18,
+	PlateMetaSize = 9,
+	PlateRimThickness = 1.15,
+	PlateGlowThickness = 3.5,
+	TypingHeight = 24,
+	TypingWidth = 62,
+	TypingDotSize = 15,
+	TypingDotDuration = 0.62,
+	TypingDebounce = 0.40,
+	TypingHeartbeat = 3.0, -- refresh the server timeout while the chat input remains focused
+	TypingServerTimeout = 7.0,
+	DistanceFadeStart = 45,
+	DistanceFadeEnd = 75,
+	DistanceFadeUpdateInterval = 0.15,
+	SettingsButtonEnabled = true,
+	Region = {
+		Enabled = true,
+		EnabledByDefault = false, -- region is opt-in
+		CountryOnly = true,
+	},
+	Device = {
+		Enabled = true,
+	},
+}
+
+Config.Presence = {
+	Enabled = true,
+	AFKTimeout = 300, -- 5 minutes in published experiences
+	StudioTestMode = true, -- automatically shortens the timer in Studio only
+	StudioTestTimeout = 15, -- seconds; set StudioTestMode=false to test the real 5-minute timer
+	PollInterval = 0.5,
+	SleepyAttribute = "ModernIdentitySleepy",
+	SpectralAttribute = "ModernIdentitySpectral",
+	SpectralMaterial = Enum.Material.ForceField,
+	SpectralOnWindowUnfocused = true,
+	Zzz = {
+		Width = 34,
+		Height = 22,
+		TextSize = 13,
+		FloatPixels = 14,
+		CycleDuration = 1.15,
+		Stagger = 0.52,
+	},
+}
+
+Config.Server = {
+	-- This replicated attribute is set by the server, never by a client RemoteEvent.
+	AccentAttribute = "ModernBubbleChatAccent",
+	DeviceAttribute = "ModernIdentityDevice",
+	RegionAttribute = "ModernIdentityRegion",
+	ShowRegionAttribute = "ModernIdentityShowRegion",
+	TypingAttribute = "ModernIdentityTyping",
+	SleepyAttribute = "ModernIdentitySleepy",
+	SpectralAttribute = "ModernIdentitySpectral",
+	RemoteName = "ModernIdentityRemote",
+
+	-- Optional server-authoritative overrides.
+	-- Example:
+	-- CustomAccentByUserId = {
+	--     [123456789] = Color3.fromRGB(255, 105, 180),
+	-- },
+	CustomAccentByUserId = {},
+}
+
+return Config
+</ProtectedString></Properties></Item></Item><Item class="Folder" referent="RBX00000021"><Properties><string name="Name">ServerScriptService</string></Properties><Item class="Script" referent="RBX00000013"><Properties><string name="Name">DuskyServer</string><ProtectedString name="Source">--!strict
+-- DUSKY SERVER BOOTSTRAP
+-- Add server ModuleScripts to ReplicatedStorage/Dusky/ServerModules and list them below.
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local DuskyFolder = ReplicatedStorage:WaitForChild("Dusky")
+local Shared = DuskyFolder:WaitForChild("Shared")
+local ServerModules = DuskyFolder:WaitForChild("ServerModules")
+
+local Config = require(Shared:WaitForChild("DuskyConfig"))
+local Core = require(Shared:WaitForChild("DuskyCore"))
+local Diagnostics = Core.new("SERVER", Config)
+
+if Config.Diagnostics.PrintBanner then
+    -- The banner itself is the brand mark; the startup result is logged below.
+    print(Config.Branding.Banner)
+    print("")
+end
+
+Diagnostics:Log("Server bootstrap online. Initializing modules...")
+Diagnostics:AttachRuntimeMonitor()
+
+local manifest = {
+    {
+        Name = "Overhead Identity",
+        ScriptName = "OverheadIdentityServer",
+        ConfigKey = "OverheadIdentity",
+        Dependencies = { "ModernBubbleChatConfig" },
+    },
+}
+
+for _, entry in ipairs(manifest) do
+    local moduleScript = ServerModules:FindFirstChild(entry.ScriptName)
+    local enabled = Config.Modules[entry.ConfigKey] ~= false
+    Diagnostics:StartModule(
+        entry.Name,
+        moduleScript,
+        enabled,
+        ReplicatedStorage,
+        entry.Dependencies
+    )
+end
+
+Diagnostics:Finish()
+local report = Diagnostics:GetReport()
+DuskyFolder:SetAttribute("ServerStatus", if report.Failed == 0 then "Started" else "StartedWithIssues")
+DuskyFolder:SetAttribute("ServerModulesStarted", report.Started)
+DuskyFolder:SetAttribute("ServerModulesFailed", report.Failed)
+DuskyFolder:SetAttribute("ServerRuntimeErrors", report.RuntimeErrors)
+</ProtectedString><bool name="Disabled">true</bool></Properties></Item><Item class="Folder" referent="RBX00000020"><Properties><string name="Name">DuskyServerPrivate</string></Properties><Item class="Folder" referent="RBX00000015"><Properties><string name="Name">ServerModules</string></Properties><Item class="ModuleScript" referent="RBX00000014"><Properties><string name="Name">OverheadIdentityServer</string><ProtectedString name="Source">--!strict
+-- Managed by Dusky. This module is started by the Dusky bootstrap.
+local Module = {}
+
+function Module.Start(context: any)
+	-- Modern Overhead Identity - server authority
+	-- TextChatService remains the sole chat transport and filtering authority.
+	-- This RemoteEvent carries only small metadata/status signals, never message text.
+
+	local Players = game:GetService("Players")
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+	local TextChatService = game:GetService("TextChatService")
+	local LocalizationService = game:GetService("LocalizationService")
+
+	local DuskyFolder = ReplicatedStorage:WaitForChild("Dusky")
+	local Shared = DuskyFolder:WaitForChild("Shared")
+	local Config = require(Shared:WaitForChild("ModernBubbleChatConfig"))
+	local ServerConfig = Config.Server
+	local IdentityConfig = Config.Identity
+	local PresenceConfig = Config.Presence
+
+	local remote = ReplicatedStorage:FindFirstChild(ServerConfig.RemoteName)
+	if remote and not remote:IsA("RemoteEvent") then
+		remote:Destroy()
+		remote = nil
+	end
+	if not remote then
+		remote = Instance.new("RemoteEvent")
+		remote.Name = ServerConfig.RemoteName
+		remote.Parent = ReplicatedStorage
+	end
+
+	local lastRequest: {[Player]: {[string]: number}} = {}
+	local typingTokens: {[Player]: number} = {}
+	local regionTokens: {[Player]: number} = {}
+	local typingStates: {[Player]: boolean} = {}
+	local spectralRecords: {[Player]: any} = {}
+	local characterConnections: {[Player]: {RBXScriptConnection}} = {}
+	local setTyping: (Player, boolean) -&gt; ()
+	local restoreSpectral: (Player) -&gt; ()
+
+	local function disableDefaultOverheadBubbles()
+		local bubbleConfiguration = TextChatService:WaitForChild("BubbleChatConfiguration", 10)
+		if bubbleConfiguration and bubbleConfiguration:IsA("BubbleChatConfiguration") then
+			bubbleConfiguration.Enabled = false
+		else
+			context:Warn("BubbleChatConfiguration not found; disable default bubbles in Studio if needed.")
+		end
+	end
+
+	local function allowedRate(player: Player, action: string, interval: number): boolean
+		local now = os.clock()
+		local bucket = lastRequest[player]
+		if not bucket then
+			bucket = {}
+			lastRequest[player] = bucket
+		end
+		local previous = bucket[action] or 0
+		if now - previous &lt; interval then
+			return false
+		end
+		bucket[action] = now
+		return true
+	end
+
+
+	local function applyForceFieldToPart(record, part: BasePart)
+		if not record or not part or not part.Parent then
+			return
+		end
+		if record.Original[part] == nil then
+			record.Original[part] = {
+				Material = part.Material,
+				MaterialVariant = part.MaterialVariant,
+			}
+		end
+		-- Keep Color and BrickColor untouched so each avatar retains its own palette.
+		pcall(function()
+			part.MaterialVariant = ""
+			part.Material = PresenceConfig.SpectralMaterial
+		end)
+	end
+
+	local function applySpectral(player: Player, character: Model)
+		local existing = spectralRecords[player]
+		if existing and existing.Character == character then
+			return
+		end
+		if existing then
+			restoreSpectral(player)
+		end
+
+		local record = {
+			Character = character,
+			Original = {},
+			DescendantConnection = nil,
+		}
+		spectralRecords[player] = record
+
+		record.DescendantConnection = character.DescendantAdded:Connect(function(descendant)
+			if descendant:IsA("BasePart") and spectralRecords[player] == record then
+				applyForceFieldToPart(record, descendant)
+			end
+		end)
+
+		for _, descendant in ipairs(character:GetDescendants()) do
+			if descendant:IsA("BasePart") then
+				applyForceFieldToPart(record, descendant)
+			end
+		end
+	end
+
+	restoreSpectral = function(player: Player)
+		local record = spectralRecords[player]
+		if not record then
+			return
+		end
+		spectralRecords[player] = nil
+		if record.DescendantConnection then
+			record.DescendantConnection:Disconnect()
+		end
+
+		for part, original in pairs(record.Original) do
+			if part and part.Parent then
+				pcall(function()
+					part.Material = original.Material
+					part.MaterialVariant = original.MaterialVariant
+				end)
+			end
+		end
+		table.clear(record.Original)
+	end
+
+	local function setSpectral(player: Player, isSpectral: boolean)
+		local current = player:GetAttribute(ServerConfig.SpectralAttribute) == true
+		if current == isSpectral then
+			-- Recover gracefully if a character appeared just before the state packet.
+			if isSpectral and player.Character and not spectralRecords[player] then
+				applySpectral(player, player.Character)
+			end
+			return
+		end
+		player:SetAttribute(ServerConfig.SpectralAttribute, isSpectral)
+		if isSpectral then
+			local character = player.Character
+			if character then
+				applySpectral(player, character)
+			end
+		else
+			restoreSpectral(player)
+		end
+	end
+
+	local function setSleepy(player: Player, isSleepy: boolean)
+		if player:GetAttribute(ServerConfig.SleepyAttribute) ~= isSleepy then
+			player:SetAttribute(ServerConfig.SleepyAttribute, isSleepy)
+		end
+	end
+
+	local function bindCharacterLifecycle(player: Player)
+		local connections = {}
+		table.insert(connections, player.CharacterAdded:Connect(function(character)
+				if player:GetAttribute(ServerConfig.SpectralAttribute) == true then
+					task.defer(function()
+						if player.Parent == Players and player.Character == character then
+							applySpectral(player, character)
+						end
+					end)
+				end
+			end))
+		table.insert(connections, player.CharacterRemoving:Connect(function()
+				restoreSpectral(player)
+			end))
+		characterConnections[player] = connections
+	end
+
+	local function applyAccent(player: Player)
+		local override = ServerConfig.CustomAccentByUserId[player.UserId]
+		if typeof(override) == "Color3" then
+			player:SetAttribute(ServerConfig.AccentAttribute, override)
+		else
+			player:SetAttribute(ServerConfig.AccentAttribute, nil)
+		end
+	end
+
+	local function armTypingTimeout(player: Player)
+		typingTokens[player] = (typingTokens[player] or 0) + 1
+		local token = typingTokens[player]
+		task.delay(Config.Identity.TypingServerTimeout, function()
+			if player.Parent == Players and typingTokens[player] == token then
+				setTyping(player, false)
+			end
+		end)
+	end
+
+	setTyping = function(player: Player, isTyping: boolean)
+		if typingStates[player] == isTyping then
+			-- Repeated "true" packets are low-frequency heartbeats that keep a
+			-- focused chat input from timing out during long messages.
+			if isTyping then
+				armTypingTimeout(player)
+			end
+			return
+		end
+		typingStates[player] = isTyping
+		player:SetAttribute(ServerConfig.TypingAttribute, isTyping)
+		if isTyping then
+			armTypingTimeout(player)
+		else
+			typingTokens[player] = (typingTokens[player] or 0) + 1
+		end
+	end
+
+	local function resolveRegion(player: Player)
+		regionTokens[player] = (regionTokens[player] or 0) + 1
+		local token = regionTokens[player]
+		task.spawn(function()
+			local success, result = pcall(function()
+				return LocalizationService:GetCountryRegionForPlayerAsync(player)
+			end)
+			if player.Parent ~= Players or regionTokens[player] ~= token then
+				return
+			end
+			if player:GetAttribute(ServerConfig.ShowRegionAttribute) ~= true then
+				return
+			end
+			if success and typeof(result) == "string" and #result == 2 and result ~= "XX" then
+				player:SetAttribute(ServerConfig.RegionAttribute, string.upper(result))
+			else
+				player:SetAttribute(ServerConfig.RegionAttribute, nil)
+				context:Warn("Country lookup unavailable for " .. player.Name)
+			end
+		end)
+	end
+
+	local function onPlayerAdded(player: Player)
+		applyAccent(player)
+		player:SetAttribute(ServerConfig.DeviceAttribute, "Unknown")
+		player:SetAttribute(ServerConfig.TypingAttribute, false)
+		player:SetAttribute(ServerConfig.SleepyAttribute, false)
+		player:SetAttribute(ServerConfig.SpectralAttribute, false)
+		bindCharacterLifecycle(player)
+		local shareRegion = IdentityConfig.Region.Enabled and IdentityConfig.Region.EnabledByDefault
+		player:SetAttribute(ServerConfig.ShowRegionAttribute, shareRegion)
+		player:SetAttribute(ServerConfig.RegionAttribute, nil)
+		if shareRegion then
+			resolveRegion(player)
+		end
+		if player.Character and player:GetAttribute(ServerConfig.SpectralAttribute) == true then
+			applySpectral(player, player.Character)
+		end
+	end
+
+	disableDefaultOverheadBubbles()
+
+	for _, player in Players:GetPlayers() do
+		onPlayerAdded(player)
+	end
+	Players.PlayerAdded:Connect(onPlayerAdded)
+
+	-- Assign the cast to a local first. Starting a statement with a parenthesized
+	-- type assertion is ambiguous to the Luau parser in this context.
+	local remoteEvent = remote :: RemoteEvent
+	remoteEvent.OnServerEvent:Connect(function(player: Player, action: any, value: any)
+		if typeof(action) ~= "string" then
+			return
+		end
+
+		if action == "Typing" then
+			if typeof(value) ~= "boolean" or not allowedRate(player, "Typing", 0.04) then
+				return
+			end
+			setTyping(player, value)
+			return
+		end
+
+		if action == "Device" then
+			if typeof(value) ~= "string" or not allowedRate(player, "Device", 0.20) then
+				return
+			end
+			if value == "Desktop" or value == "Mobile" or value == "Controller" then
+				player:SetAttribute(ServerConfig.DeviceAttribute, value)
+			end
+			return
+		end
+
+		if action == "Sleepy" then
+			if typeof(value) ~= "boolean" or not allowedRate(player, "Sleepy", 0.05) then
+				return
+			end
+			setSleepy(player, value)
+			return
+		end
+
+		if action == "Spectral" then
+			if typeof(value) ~= "boolean" then
+				return
+			end
+			-- Focus can change quickly when switching windows; only distinct state
+			-- transitions are processed, with a very small anti-spam interval.
+			if player:GetAttribute(ServerConfig.SpectralAttribute) ~= value
+				and not allowedRate(player, "Spectral", 0.05) then
+				return
+			end
+			setSpectral(player, value)
+			return
+		end
+
+		if action == "Region" then
+			if typeof(value) ~= "boolean" or not IdentityConfig.Region.Enabled
+				or not allowedRate(player, "Region", 0.65) then
+				return
+			end
+			player:SetAttribute(ServerConfig.ShowRegionAttribute, value)
+			if value then
+				resolveRegion(player)
+			else
+				regionTokens[player] = (regionTokens[player] or 0) + 1
+				player:SetAttribute(ServerConfig.RegionAttribute, nil)
+			end
+		end
+	end)
+
+	Players.PlayerRemoving:Connect(function(player)
+		lastRequest[player] = nil
+		typingTokens[player] = nil
+		regionTokens[player] = nil
+		typingStates[player] = nil
+		restoreSpectral(player)
+		local connections = characterConnections[player]
+		if connections then
+			for _, connection in ipairs(connections) do
+				connection:Disconnect()
+			end
+			characterConnections[player] = nil
+		end
+	end)
+
+	context:Log("Server authority initialized. Filtered TextChatService messages remain authoritative.")
+end
+
+return Module
+</ProtectedString></Properties></Item></Item><Item class="Folder" referent="RBX00000019"><Properties><string name="Name">Shared</string></Properties><Item class="ModuleScript" referent="RBX00000016"><Properties><string name="Name">DuskyConfig</string><ProtectedString name="Source">--!strict
+-- DUSKY framework configuration.
+
+local RunService = game:GetService("RunService")
+-- Add new client/server ModuleScripts to the corresponding bootstrap manifest.
+
+local Config = {
+    Name = "DUSKY",
+    Version = "1.2.0",
+    DebugMode = false,
+
+    Branding = {
+        -- Both bootstraps read this shared branding definition.
+        -- Studio displays the ASCII cat; published games use a compact text banner.
+        -- DUSKY CAT BANNER v1
+        Banner = "\n" .. [=[
+    /\_/\
+   ( o.o )
+    &gt; ^ &lt;
+   /|   |\
+  (_|   |_)
+  
+  D U S K Y
+]=],
+    },
+
+    Diagnostics = {
+        Enabled = true,
+        CaptureRuntimeErrors = true,
+        ShowTracebacks = false,
+        PrintBanner = true,
+        PrintSummary = true,
+    },
+
+    Modules = {
+        OverheadIdentity = true,
+        Footsteps = true,
+
+        Notifications = true,
+    },
+
+    -- Marker-driven footsteps. Add your own uploaded/licensed audio IDs below.
+    -- Leave a surface array empty to fall back to Default (or remain silent).
+    Footsteps = {
+        Enabled = true,
+        MarkerName = "Footstep",
+        SurfaceAttributeName = "DuskyFootstepSurface",
+        DebugMarkers = false,
+
+        CharacterWaitTimeout = 10,
+        MinimumHorizontalSpeed = 1.0,
+        MinimumStepInterval = 0.09,
+        RaycastUpOffset = 0.35,
+        RaycastDownDistance = 2.5,
+        MaximumGroundDistance = 1.65,
+        RespectCanCollide = true,
+        MaximumConcurrentSoundsPerCharacter = 8,
+
+        Audio = {
+            Volume = 0.55,
+            VolumeVariation = 0.08,
+            SpeedVolumeMultiplier = 0.28,
+            PlaybackSpeedMinimum = 0.96,
+            PlaybackSpeedMaximum = 1.04,
+            RollOffMinDistance = 4,
+            RollOffMaxDistance = 38,
+            CleanupAfterSeconds = 8,
+        },
+
+        -- A marker parameter can also be used to select the foot:
+        -- Footstep / Left and Footstep / Right. If omitted, sides alternate.
+        MaterialGroups = {
+            Concrete = { "Concrete", "Asphalt", "Brick", "Pavement", "Cobblestone" },
+            Grass = { "Grass", "LeafyGrass" },
+            Wood = { "Wood", "WoodPlanks" },
+            Metal = { "Metal", "DiamondPlate", "CorrodedMetal", "Foil" },
+            Sand = { "Sand" },
+            Snow = { "Snow" },
+            Ice = { "Ice", "Glacier" },
+            Stone = { "Rock", "Slate", "Granite", "Marble", "Limestone", "Sandstone", "Basalt", "CrackedLava" },
+            Dirt = { "Ground", "Mud" },
+            Fabric = { "Fabric" },
+            Carpet = { "Carpet" },
+            Glass = { "Glass" },
+            Water = { "Water" },
+        },
+
+        -- Paste IDs as numbers or strings such as "rbxassetid://123456789".
+        -- Use 3-8 different recordings per surface for a natural, non-repeating result.
+        -- These arrays contain Roblox asset IDs; verify asset permissions before reuse.
+        SoundBank = {
+            -- Fallback surface (used when a material has no dedicated group)
+            Default = {
+                87061775498714, -- Concrete Footstep (IDogeffI)
+                90239756821422, -- Concrete footstep (yrichgb)
+                104345504554799, -- Black Laboratory concrete 1
+                70639393862430, -- Black Laboratory concrete 2
+                96955798612091, -- Black Laboratory concrete 4
+                78982375383648, -- Black Laboratory concrete 6
+            },
+            Concrete = {
+                104345504554799, -- Black Laboratory concrete 1
+                70639393862430, -- Black Laboratory concrete 2
+                108290664490396, -- Black Laboratory concrete 3
+                96955798612091, -- Black Laboratory concrete 4
+                120195545352847, -- Black Laboratory concrete 5
+                78982375383648, -- Black Laboratory concrete 6
+            },
+            Grass = {
+                73076319380473, -- Black Laboratory grass 1
+                112985133441607, -- Black Laboratory grass 2
+                115438917666178, -- Black Laboratory grass 3
+                100787344013219, -- Black Laboratory grass 4
+                92061301674605, -- Black Laboratory grass 5
+                92614595247225, -- Black Laboratory grass 7
+            },
+            Wood = {
+                136507037003210, -- Black Laboratory wood plank 1
+                95897689644876, -- Black Laboratory wood plank 2
+                86757586209661, -- Black Laboratory wood plank 3
+                85890435849962, -- Black Laboratory wood plank 4
+                102979601052590, -- Black Laboratory wood plank 5
+                137526436035209, -- Black Laboratory wood 5
+            },
+            Metal = {
+                114246762368685, -- Black Laboratory metal 3
+                132729689652587, -- Black Laboratory metal 4
+                113703432248314, -- Black Laboratory metal 6
+                139723537411614, -- SCP:CB Metal Footstep 8 (CC BY-SA 3.0)
+                131518389717524, -- SCP:CB Metal Footstep 7 (CC BY-SA 3.0)
+            },
+            Sand = {
+                98912102275037, -- Sand Footstep
+                75761627743979, -- Black Laboratory sand 3
+                138625015049881, -- Black Laboratory sand 4
+                129660775769813, -- Black Laboratory sand 5
+                133266114465637, -- Black Laboratory sand 7
+            },
+            Snow = {
+                96692894596329, -- Snow Footstep 1
+                128551000876862, -- Snow Footstep 2
+                104023118530628, -- Snow Footstep 3
+                75297687214064, -- Snow Footstep 4
+                123155171379155, -- Snow Footstep 5
+            },
+            Ice = {
+                107494638156040, -- Ice Footstep
+                110543611091180, -- ice footstep 1
+                83162631966899, -- ice footstep 2
+                111579876699567, -- ice footstep 3
+                72297337649619, -- ice footstep 4
+            },
+            Stone = {
+                133325104274958, -- Stone Footstep 1 (SFX)
+                93803555891980, -- Stone Footstep 2 (SFX)
+                85682518019906, -- Stone Footstep 3 (SFX)
+                80346333847986, -- Stone Footstep 4 (SFX)
+                140594308250996, -- Stone Footstep 5 (SFX)
+                82615619091463, -- Stone Footstep 6 (SFX)
+            },
+            Dirt = {
+                82405282985167, -- Black Laboratory dirt 2
+                76097549017072, -- Black Laboratory dirt 4
+                103802567297371, -- Black Laboratory dirt 5
+                83191980763392, -- Black Laboratory dirt 6
+                135486775506797, -- Black Laboratory dirt 7
+            },
+            Fabric = {
+                109391600582368, -- fabric footstep 1
+                73354763757893, -- fabric footstep 2
+                84698033467698, -- fabric footstep 3
+                74522335342989, -- fabric footstep 4
+                121968170493575, -- footstep_fabric
+            },
+            Carpet = {
+                91882016473062, -- Carpet Footstep 1
+                111131620367547, -- Carpet Footstep 2
+                73343053773763, -- Carpet Footstep 3
+                123224557798023, -- Carpet Footstep 4
+                92103616531947, -- Carpet Footstep 5
+                77619756895899, -- Carpet Footstep 7
+            },
+            Glass = {
+                122856484413294, -- Glass Footstep 1
+                103187868441325, -- Glass Footstep 2
+                91565595598204, -- Glass Footstep 3
+                133734219918156, -- Footstep (glass)
+            },
+            Water = {
+                127535679679925, -- Water Footstep 1
+                131880769929031, -- Water Footstep 2
+                96891952448950, -- Water Footstep 3
+                103863982209862, -- footstep_water 1
+                115018079861770, -- footstep_water 2
+                95647321550529, -- footstep_water 3
+            },
+        },
+    },
+    -- Client-side toast notifications and Studio-only preview panel.
+    Notifications = {
+        Enabled = true,
+        DefaultDuration = 4.5,
+        MaxVisible = 4,
+        MaxQueued = 12,
+        MaxMessageCharacters = 180,
+        DeveloperPanel = {
+            Enabled = true,
+            StudioOnly = true,
+            ToggleKey = "F7",
+        },
+    },
+
+}
+
+-- The in-game F9 console renders with a proportional font, so the FIGlet
+-- wordmark only aligns in Studio's output window. Live games get a
+-- compact banner whose single-line segments cannot be misaligned.
+if not RunService:IsStudio() then
+    Config.Branding.Banner = "\n"
+        .. "═══════════════════════════════\n"
+        .. "  DUSKY  ·  v" .. Config.Version .. "\n"
+        .. "═══════════════════════════════"
+end
+
+return Config
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX00000017"><Properties><string name="Name">DuskyCore</string><ProtectedString name="Source">--!strict
+-- DUSKY diagnostics, module lifecycle and runtime error monitor.
+
+local Core = {}
+Core.__index = Core
+
+local function firstLine(message: string): string
+    local line = string.match(message, "([^\r\n]+)") or message
+    if #line &gt; 240 then
+        line = string.sub(line, 1, 237) .. "..."
+    end
+    return line
+end
+
+local function tracebackHandler(err: any): string
+    return debug.traceback(tostring(err), 2)
+end
+
+function Core.new(side: string, config: any)
+    local self = setmetatable({}, Core)
+    self.Side = string.upper(side)
+    self.Config = config or {}
+    self.Records = {}
+    self.RuntimeErrorCount = 0
+    self.StartedCount = 0
+    self.DisabledCount = 0
+    self.FailedCount = 0
+    self._connections = {}
+    self._reportedRuntimeKeys = {}
+    self._activeModule = "Bootstrap"
+    return self
+end
+
+function Core:_write(level: string, message: string)
+    if self.Config.Diagnostics and self.Config.Diagnostics.Enabled == false then
+        return
+    end
+    local line = ("[DUSKY][%s][%s] %s"):format(self.Side, string.upper(level), message)
+    if level == "WARN" or level == "ERROR" or level == "FAILED" then
+        warn(line)
+    else
+        print(line)
+    end
+end
+
+function Core:Log(message: string)
+    self:_write("INFO", message)
+end
+
+function Core:Warn(message: string)
+    self:_write("WARN", message)
+end
+
+function Core:Error(message: string)
+    self:_write("ERROR", message)
+end
+
+function Core:ReportRuntimeError(sourceName: string, message: string, stackTrace: string?)
+    self.RuntimeErrorCount += 1
+    self:_write("ERROR", ("Runtime error in %s: %s"):format(sourceName, firstLine(message)))
+
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local duskyFolder = ReplicatedStorage:FindFirstChild("Dusky")
+    if duskyFolder then
+        local attributeName = if self.Side == "CLIENT" then "ClientRuntimeErrors" else "ServerRuntimeErrors"
+        duskyFolder:SetAttribute(attributeName, self.RuntimeErrorCount)
+    end
+
+    local diagnostics = self.Config.Diagnostics or {}
+    if (diagnostics.ShowTracebacks or self.Config.DebugMode == true) and stackTrace then
+        print(("[DUSKY][%s][TRACEBACK][%s]\n%s"):format(self.Side, sourceName, stackTrace))
+    end
+end
+
+function Core:AttachRuntimeMonitor()
+    local diagnostics = self.Config.Diagnostics or {}
+    if diagnostics.CaptureRuntimeErrors == false then
+        self:Log("Runtime error monitoring disabled by configuration.")
+        return
+    end
+
+    if self.Side == "CLIENT" then
+        local ok, connectionOrError = pcall(function()
+            local LogService = game:GetService("LogService")
+            return LogService.MessageOut:Connect(function(message: string, messageType: Enum.MessageType)
+                if messageType ~= Enum.MessageType.MessageError then
+                    return
+                end
+                if string.sub(message, 1, 7) == "[DUSKY]" then
+                    return
+                end
+                self:ReportRuntimeError("Client runtime", message, nil)
+            end)
+        end)
+        if ok and connectionOrError then
+            table.insert(self._connections, connectionOrError)
+        else
+            self:Warn("Could not attach client runtime error monitor: " .. tostring(connectionOrError))
+        end
+    else
+        local ok, connectionOrError = pcall(function()
+            local ScriptContext = game:GetService("ScriptContext")
+            return ScriptContext.Error:Connect(function(message: string, stackTrace: string, sourceScript: Instance)
+                local sourceName = "Unknown script"
+                if sourceScript then
+                    sourceName = sourceScript:GetFullName()
+                end
+                self:ReportRuntimeError(sourceName, message, stackTrace)
+            end)
+        end)
+        if ok and connectionOrError then
+            table.insert(self._connections, connectionOrError)
+        else
+            self:Warn("Could not attach server runtime error monitor: " .. tostring(connectionOrError))
+        end
+    end
+end
+
+function Core:_makeModuleContext(moduleName: string)
+    local core = self
+    local context = {
+        Side = self.Side,
+        ModuleName = moduleName,
+    }
+
+    function context:Log(message: string)
+        core:_write("INFO", ("[%s] %s"):format(moduleName, message))
+    end
+
+    function context:Warn(message: string)
+        core:_write("WARN", ("[%s] %s"):format(moduleName, message))
+    end
+
+    function context:Error(message: string)
+        core:ReportRuntimeError(moduleName, message, nil)
+    end
+
+    function context:Protect(label: string, callback: (...any) -&gt; ...any, ...: any)
+        local args = table.pack(...)
+        local results = table.pack(xpcall(function()
+            return callback(table.unpack(args, 1, args.n))
+        end, tracebackHandler))
+        if not results[1] then
+            core:ReportRuntimeError(moduleName .. "/" .. label, tostring(results[2]), tostring(results[2]))
+        end
+        return table.unpack(results, 1, results.n)
+    end
+
+    function context:Connect(signal: RBXScriptSignal, label: string, callback: (...any) -&gt; ())
+        return signal:Connect(function(...)
+            local args = table.pack(...)
+            local ok, err = xpcall(function()
+                callback(table.unpack(args, 1, args.n))
+            end, tracebackHandler)
+            if not ok then
+                core:ReportRuntimeError(moduleName .. "/" .. label, tostring(err), tostring(err))
+            end
+        end)
+    end
+
+    function context:Spawn(label: string, callback: () -&gt; ())
+        return task.spawn(function()
+            local ok, err = xpcall(callback, tracebackHandler)
+            if not ok then
+                core:ReportRuntimeError(moduleName .. "/" .. label, tostring(err), tostring(err))
+            end
+        end)
+    end
+
+    return context
+end
+
+function Core:StartModule(
+    moduleName: string,
+    moduleScript: Instance?,
+    enabled: boolean,
+    dependencyRoot: Instance?,
+    dependencyNames: {string}?
+)
+    local startedAt = os.clock()
+    local record = {
+        Name = moduleName,
+        Status = "STARTING",
+        Duration = 0,
+        Error = nil,
+    }
+    table.insert(self.Records, record)
+
+    if not enabled then
+        record.Status = "DISABLED"
+        self.DisabledCount += 1
+        self:_write("STATUS", moduleName .. string.rep(".", math.max(2, 30 - #moduleName)) .. " DISABLED")
+        return false
+    end
+
+    if dependencyNames and #dependencyNames &gt; 0 then
+        for _, dependencyName in ipairs(dependencyNames) do
+            if not dependencyRoot or not dependencyRoot:FindFirstChild(dependencyName) then
+                record.Status = "FAILED"
+                record.Error = "Missing dependency: " .. dependencyName
+                record.Duration = os.clock() - startedAt
+                self.FailedCount += 1
+                self:_write("FAILED", moduleName .. " could not start; missing dependency " .. dependencyName)
+                return false
+            end
+        end
+    end
+
+    if not moduleScript or not moduleScript:IsA("ModuleScript") then
+        record.Status = "FAILED"
+        record.Error = "ModuleScript not found"
+        record.Duration = os.clock() - startedAt
+        self.FailedCount += 1
+        self:_write("FAILED", moduleName .. " ModuleScript was not found")
+        return false
+    end
+
+    self._activeModule = moduleName
+    local typedModuleScript = moduleScript :: ModuleScript
+    local requireOk, moduleOrError = xpcall(function()
+        return require(typedModuleScript)
+    end, tracebackHandler)
+
+    if not requireOk then
+        record.Status = "FAILED"
+        record.Error = tostring(moduleOrError)
+        record.Duration = os.clock() - startedAt
+        self.FailedCount += 1
+        self:_write("FAILED", moduleName .. " failed while requiring: " .. firstLine(tostring(moduleOrError)))
+        local diagnostics = self.Config.Diagnostics or {}
+        if diagnostics.ShowTracebacks then
+            print(("[DUSKY][%s][TRACEBACK][%s]\n%s"):format(self.Side, moduleName, tostring(moduleOrError)))
+        end
+        return false
+    end
+
+    if type(moduleOrError) ~= "table" or type(moduleOrError.Start) ~= "function" then
+        record.Status = "FAILED"
+        record.Error = "Module must return a table with a Start(context) function"
+        record.Duration = os.clock() - startedAt
+        self.FailedCount += 1
+        self:_write("FAILED", moduleName .. " must return { Start = function(context) ... end }")
+        return false
+    end
+
+    local startOk, startResult = xpcall(function()
+        return moduleOrError.Start(self:_makeModuleContext(moduleName))
+    end, tracebackHandler)
+
+    record.Duration = os.clock() - startedAt
+    if not startOk then
+        record.Status = "FAILED"
+        record.Error = tostring(startResult)
+        self.FailedCount += 1
+        self:_write("FAILED", moduleName .. " failed during startup: " .. firstLine(tostring(startResult)))
+        local diagnostics = self.Config.Diagnostics or {}
+        if diagnostics.ShowTracebacks then
+            print(("[DUSKY][%s][TRACEBACK][%s]\n%s"):format(self.Side, moduleName, tostring(startResult)))
+        end
+        return false
+    end
+
+    record.Status = "STARTED"
+    self.StartedCount += 1
+    self:_write("STATUS", ("%s%s STARTED  (%.1f ms)"):format(
+        moduleName,
+        string.rep(".", math.max(2, 30 - #moduleName)),
+        record.Duration * 1000
+    ))
+    return true
+end
+
+function Core:Finish()
+    local total = #self.Records
+    self:Log(("Modules: %d started | %d disabled | %d failed"):format(
+        self.StartedCount,
+        self.DisabledCount,
+        self.FailedCount
+    ))
+
+    if self.FailedCount == 0 then
+        self:Log(("DUSKY %s STARTED!"):format(self.Side))
+    else
+        self:Warn(("DUSKY %s STARTED WITH ISSUES (%d/%d modules failed)"):format(
+            self.Side,
+            self.FailedCount,
+            total
+        ))
+    end
+end
+
+function Core:GetReport()
+    local copy = {}
+    for index, record in ipairs(self.Records) do
+        copy[index] = table.clone(record)
+    end
+    return {
+        Side = self.Side,
+        Version = self.Config.Version or "unknown",
+        Started = self.StartedCount,
+        Disabled = self.DisabledCount,
+        Failed = self.FailedCount,
+        RuntimeErrors = self.RuntimeErrorCount,
+        Modules = copy,
+    }
+end
+
+return Core
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX00000018"><Properties><string name="Name">ModernBubbleChatConfig</string><ProtectedString name="Source">--!strict
+-- Modern Overhead Chat - shared configuration
+-- Place this ModuleScript in ReplicatedStorage and name it ModernBubbleChatConfig.
+
+local Config = {}
+
+Config.Font = {
+	-- Roblox's bundled Accanthis ADF Std family.
+	-- Font.fromName uses the family asset name without spaces.
+	FamilyName = "AccanthisADFStd",
+	Weight = Enum.FontWeight.Regular,
+	Style = Enum.FontStyle.Normal,
+	Fallback = Enum.Font.GothamMedium,
+	Size = 17,
+}
+
+Config.Appearance = {
+	BackgroundTop = Color3.fromRGB(31, 33, 42),
+	BackgroundBottom = Color3.fromRGB(12, 14, 19),
+	TextColor = Color3.fromRGB(245, 245, 249),
+
+	CornerRadius = 13,
+	PaddingX = 17,
+	PaddingY = 12,
+	LineHeight = 23,
+
+	MinWidth = 76,
+	MaxWidth = 324,
+	CanvasWidth = 360,
+	CanvasPadding = 5,
+	StackGap = 8,
+
+	-- Messages sent close together form a connected visual group.
+	ConnectedStackGap = 0,
+	ConnectedOlderTextColor = Color3.fromRGB(199, 203, 213),
+	ConnectedOlderBackgroundTransparency = 0.13,
+	ConnectedOlderRimTransparency = 0.34,
+	ConnectedOlderGlowTransparency = 0.92,
+	ConnectedOlderShadowTransparency = 0.66,
+
+	-- Small downward speech pointer, rendered behind the bubble card.
+	TailSize = 16,
+	TailVisibleDepth = 12,
+	TailClipOverlap = 2, -- lets the tail sit cleanly over the body rim
+
+	-- Space above the character's head, in studs.
+	HeightAboveHead = 4.05,
+	MaxDistance = 85,
+
+	ShadowTransparency = 0.48,
+	RimThickness = 1.35,
+	GlowThickness = 4,
+	RimTransparency = 0.12,
+	GlowTransparency = 0.80,
+}
+
+Config.Animation = {
+	-- The card rotates around its top-center anchor.
+	SwingStartAngle = -48,
+	SwingDuration = 0.38,
+	SwingEasingStyle = Enum.EasingStyle.Back,
+	SwingEasingDirection = Enum.EasingDirection.Out,
+
+	-- Messages sent within this interval join the same visual stack.
+	ConnectionWindow = 15.0, -- seconds between messages to remain in the same connected group
+
+	-- Short messages keep a little elegance; long messages accelerate.
+	LetterStagger = 0.007, -- maximum delay between graphemes
+	LetterStaggerMin = 0.0042,
+	LetterStaggerReductionPerGrapheme = 0.0000175,
+	LetterDuration = 0.12,
+	LetterStartOffset = 8,
+
+	ExitDuration = 0.25,
+	ExitAngle = 34,
+
+	RimFadeDuration = 0.30,
+	GlowFadeDuration = 0.42,
+
+	-- Signature entrance: swing, rim sweep, and reveal run together.
+	RimSweepDuration = 0.34,
+	RevealPause = 0,
+
+	-- Subtle idle breathing starts after the rim sweep.
+	BreathingDuration = 2.8,
+	BreathingGlowTransparency = 0.70,
+	BreathingRimTransparency = 0.07,
+}
+
+Config.Limits = {
+	MaxBubblesPerPlayer = 3,
+	MaxDisplayGraphemes = 180,
+	MaxLines = 8,
+	MaxBubbleLifetime = 12.0,
+	BaseBubbleLifetime = 10.0,
+	LifetimePerGrapheme = 0.018,
+	HeadWaitSeconds = 1.5,
+}
+
+Config.Identity = {
+	Enabled = true,
+	ShowUsername = false, -- optional username subtitle; disabled by default
+	ShowTeamBadge = true,
+	PlateWidth = 224,
+	PlateHeight = 43,
+	PlateCanvasHeight = 76,
+	PlateHeightAboveHead = 2.55,
+	PlateCornerRadius = 11,
+	PlateBackgroundTop = Color3.fromRGB(27, 29, 37),
+	PlateBackgroundBottom = Color3.fromRGB(12, 14, 19),
+	PlateTextColor = Color3.fromRGB(246, 246, 250),
+	SecondaryTextColor = Color3.fromRGB(153, 157, 170),
+	PlateNameSize = 18,
+	PlateMetaSize = 9,
+	PlateRimThickness = 1.15,
+	PlateGlowThickness = 3.5,
+	TypingHeight = 24,
+	TypingWidth = 62,
+	TypingDotSize = 15,
+	TypingDotDuration = 0.62,
+	TypingDebounce = 0.40,
+	TypingHeartbeat = 3.0, -- refresh the server timeout while the chat input remains focused
+	TypingServerTimeout = 7.0,
+	DistanceFadeStart = 45,
+	DistanceFadeEnd = 75,
+	DistanceFadeUpdateInterval = 0.15,
+	SettingsButtonEnabled = true,
+	Region = {
+		Enabled = true,
+		EnabledByDefault = false, -- region is opt-in
+		CountryOnly = true,
+	},
+	Device = {
+		Enabled = true,
+	},
+}
+
+Config.Presence = {
+	Enabled = true,
+	AFKTimeout = 300, -- 5 minutes in published experiences
+	StudioTestMode = true, -- automatically shortens the timer in Studio only
+	StudioTestTimeout = 15, -- seconds; set StudioTestMode=false to test the real 5-minute timer
+	PollInterval = 0.5,
+	SleepyAttribute = "ModernIdentitySleepy",
+	SpectralAttribute = "ModernIdentitySpectral",
+	SpectralMaterial = Enum.Material.ForceField,
+	SpectralOnWindowUnfocused = true,
+	Zzz = {
+		Width = 34,
+		Height = 22,
+		TextSize = 13,
+		FloatPixels = 14,
+		CycleDuration = 1.15,
+		Stagger = 0.52,
+	},
+}
+
+Config.Server = {
+	-- This replicated attribute is set by the server, never by a client RemoteEvent.
+	AccentAttribute = "ModernBubbleChatAccent",
+	DeviceAttribute = "ModernIdentityDevice",
+	RegionAttribute = "ModernIdentityRegion",
+	ShowRegionAttribute = "ModernIdentityShowRegion",
+	TypingAttribute = "ModernIdentityTyping",
+	SleepyAttribute = "ModernIdentitySleepy",
+	SpectralAttribute = "ModernIdentitySpectral",
+	RemoteName = "ModernIdentityRemote",
+
+	-- Optional server-authoritative overrides.
+	-- Example:
+	-- CustomAccentByUserId = {
+	--     [123456789] = Color3.fromRGB(255, 105, 180),
+	-- },
+	CustomAccentByUserId = {},
+}
+
+return Config
+</ProtectedString></Properties></Item></Item></Item></Item><Item class="Folder" referent="RBX00000023"><Properties><string name="Name">StarterPlayerScripts</string></Properties><Item class="LocalScript" referent="RBX00000022"><Properties><string name="Name">DuskyClient</string><ProtectedString name="Source">--!strict
+-- DUSKY CLIENT BOOTSTRAP
+-- Add client ModuleScripts to ReplicatedStorage/Dusky/ClientModules and list them below.
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local DuskyFolder = ReplicatedStorage:WaitForChild("Dusky")
+local Shared = DuskyFolder:WaitForChild("Shared")
+local ClientModules = DuskyFolder:WaitForChild("ClientModules")
+
+local Config = require(Shared:WaitForChild("DuskyConfig"))
+local Core = require(Shared:WaitForChild("DuskyCore"))
+local Diagnostics = Core.new("CLIENT", Config)
+
+if Config.Diagnostics.PrintBanner then
+    -- The banner itself is the brand mark; the startup result is logged below.
+    print(Config.Branding.Banner)
+    print("")
+end
+
+Diagnostics:Log("Client bootstrap online. Initializing modules...")
+Diagnostics:AttachRuntimeMonitor()
+
+local manifest = {
+    {
+        Name = "Notifications",
+        ScriptName = "DuskyNotifications",
+        ConfigKey = "Notifications",
+        Dependencies = {},
+    },
+
+    {
+        Name = "Overhead Identity",
+        ScriptName = "OverheadIdentityClient",
+        ConfigKey = "OverheadIdentity",
+        Dependencies = { "ModernBubbleChatConfig" },
+    },
+    {
+        Name = "Dynamic Footsteps",
+        ScriptName = "DuskyFootsteps",
+        ConfigKey = "Footsteps",
+        Dependencies = {},
+    },
+}
+
+for _, entry in ipairs(manifest) do
+    local moduleScript = ClientModules:FindFirstChild(entry.ScriptName)
+    local enabled = Config.Modules[entry.ConfigKey] ~= false
+    Diagnostics:StartModule(
+        entry.Name,
+        moduleScript,
+        enabled,
+        ReplicatedStorage,
+        entry.Dependencies
+    )
+end
+
+Diagnostics:Finish()
+
+-- Expose a small, read-only-friendly status summary in Explorer.
+local report = Diagnostics:GetReport()
+DuskyFolder:SetAttribute("ClientStatus", if report.Failed == 0 then "Started" else "StartedWithIssues")
+DuskyFolder:SetAttribute("ClientModulesStarted", report.Started)
+DuskyFolder:SetAttribute("ClientModulesFailed", report.Failed)
+DuskyFolder:SetAttribute("ClientRuntimeErrors", report.RuntimeErrors)
+</ProtectedString><bool name="Disabled">true</bool></Properties></Item></Item></Item>
+</roblox>
