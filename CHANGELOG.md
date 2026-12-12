@@ -1,5 +1,13 @@
 # Changelog
 
+## Public Alpha announcement — 2026-12-12
+
+- Opened the current DUSKY source snapshot for public testing, experimentation, and community feedback.
+- Clarified that the project is an alpha: APIs and installation guidance may change, and breaking changes are possible.
+- Documented the planned Dialogue (with the DUSKY Text Engine) and Dynamic Time & Weather modules as future work, not current features.
+- Added guidance for reporting issues and contributing.
+- No framework source code or runtime behavior was changed for this announcement.
+
 ## Source formatting cleanup — 2026-12-12
 
 - Cleaned indentation, spacing, and stale comments in both framework configuration copies.
