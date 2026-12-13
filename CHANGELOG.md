@@ -1,5 +1,14 @@
 # Changelog
 
+## DUSKY Dialogue core and UI — 2026-12-13
+
+- Added the client-side `DuskyDialogue` core for linked conversation nodes, branching choices, session lifecycle, and callbacks.
+- Added `DuskyDialogueUI`, a runtime-generated responsive ScreenGui with speaker labels, optional portraits, typewriter text, continue/skip controls, and choice buttons.
+- Integrated Dialogue with the DUSKY Text Engine and client bootstrap.
+- Added Dialogue configuration and API documentation.
+- Expanded the Public Alpha import model to 17 script instances.
+- Static source and package checks only; Roblox Studio runtime and multiplayer validation remain pending.
+
 ## DUSKY Text Engine foundation — 2026-12-13
 
 - Added the standalone client-side `DuskyTextEngine` module.

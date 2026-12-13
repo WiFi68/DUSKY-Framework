@@ -29,6 +29,13 @@ local manifest = {
     },
 
     {
+        Name = "Dialogue",
+        ScriptName = "DuskyDialogue",
+        ConfigKey = "Dialogue",
+        Dependencies = {},
+    },
+
+    {
         Name = "Notifications",
         ScriptName = "DuskyNotifications",
         ConfigKey = "Notifications",

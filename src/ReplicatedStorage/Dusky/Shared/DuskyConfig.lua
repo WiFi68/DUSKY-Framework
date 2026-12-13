@@ -36,6 +36,7 @@ local Config = {
         OverheadIdentity = true,
         Footsteps = true,
         TextEngine = true,
+        Dialogue = true,
         Notifications = true,
     },
 
@@ -199,6 +200,15 @@ local Config = {
     -- Reusable client-side text playback.
     TextEngine = {
         DefaultCharacterDelay = 0.025,
+    },
+
+
+    -- Client-side dialogue flow and runtime-generated presentation.
+    Dialogue = {
+        Enabled = true,
+        DefaultCharacterDelay = 0.025,
+        AllowSkip = true,
+        DimBackground = true,
     },
 
     -- Client-side toast notifications and Studio-only preview panel.

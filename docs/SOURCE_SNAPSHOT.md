@@ -58,3 +58,13 @@ The export log reported 14 scripts and zero source-read failures. The owner also
 The original Studio export described above contained 14 source-bearing scripts. A later repository change added `ReplicatedStorage/Dusky/ClientModules/DuskyTextEngine` as a new client module and registered it in the client bootstrap. The manual-import model was rebuilt to contain 15 source scripts.
 
 The Text Engine addition is a repository-authored follow-up, not part of the original Studio export. Its source has received static review but has not yet been executed in Roblox Studio. See [TEXT_ENGINE.md](TEXT_ENGINE.md) for the current alpha API.
+
+
+## Dialogue follow-up — 2026-12-13
+
+The repository development branch adds two client modules under `ReplicatedStorage/Dusky/ClientModules`:
+
+- `DuskyDialogue`: conversation node flow, branching choices, and session lifecycle.
+- `DuskyDialogueUI`: runtime-generated dialogue presentation, loaded by the core as a helper module.
+
+The client bootstrap starts the Dialogue core after the Text Engine. The helper UI module is not independently registered in the bootstrap manifest. The import model contains 17 script instances after these additions. This is repository-authored development work and has not yet been run in Roblox Studio.

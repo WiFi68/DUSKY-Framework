@@ -3869,7 +3869,691 @@ function TextEngine.Start(context: any)
 end
 
 return TextEngine
-]]></ProtectedString></Properties></Item></Item><Item class="Folder" referent="RBX00000005"><Properties><string name="Name">ServerModules</string></Properties><Item class="ModuleScript" referent="RBX00000004"><Properties><string name="Name">OverheadIdentityServer</string><ProtectedString name="Source">-- DUSKY SERVER MODULE PROXY
+]]></ProtectedString></Properties><Item class="ModuleScript" referent="RBX00000026"><Properties><string name="Name">DuskyDialogue</string><ProtectedString name="Source"><![CDATA[--!strict
+-- DUSKY DIALOGUE
+-- Client-side conversation flow, node progression, choices, and session lifecycle.
+
+local Dialogue = {}
+
+type DialogueDefinition = {
+    StartNode: string?,
+    Nodes: {[string]: any},
+}
+
+type PlayOptions = {
+    OnEnd: ((string, any) -> ())?,
+    OnNodeChanged: ((string, any) -> ())?,
+}
+
+type Session = {
+    Status: string,
+    Reason: string?,
+    CurrentNode: string?,
+    Stop: (Session, string?) -> boolean,
+    Wait: (Session) -> string,
+    GetStatus: (Session) -> string,
+}
+
+local SessionMethods = {}
+SessionMethods.__index = SessionMethods
+
+local initialized = false
+local enabled = false
+local playerGui: PlayerGui? = nil
+local textEngine: any = nil
+local dialogueUI: any = nil
+local dialogueConfig: {[string]: any} = {}
+local activeSession: any = nil
+
+local function safeCallback(callback: any, label: string, ...: any)
+    if type(callback) ~= "function" then
+        return
+    end
+
+    local args = table.pack(...)
+    local ok, err = pcall(function()
+        callback(table.unpack(args, 1, args.n))
+    end)
+
+    if not ok then
+        warn(("[DUSKY][DIALOGUE] %s callback failed: %s"):format(label, tostring(err)))
+    end
+end
+
+function SessionMethods:GetStatus(): string
+    return self.Status
+end
+
+function SessionMethods:Wait(): string
+    while self.Status == "Playing" do
+        task.wait()
+    end
+    return self.Status
+end
+
+function SessionMethods:_finish(reason: string)
+    if self.Status ~= "Playing" then
+        return
+    end
+
+    self.Reason = reason
+    if reason == "Completed" then
+        self.Status = "Completed"
+    elseif reason == "Failed" then
+        self.Status = "Failed"
+    else
+        self.Status = "Stopped"
+    end
+
+    if self.UI then
+        self.UI:Destroy()
+        self.UI = nil
+    end
+
+    if activeSession == self then
+        activeSession = nil
+    end
+
+    safeCallback(self.Options.OnEnd, "OnEnd", reason, self)
+end
+
+function SessionMethods:Stop(reason: string?): boolean
+    if self.Status ~= "Playing" then
+        return false
+    end
+
+    self:_finish(reason or "Stopped")
+    return true
+end
+
+function SessionMethods:_showNode(nodeId: string)
+    if self.Status ~= "Playing" then
+        return
+    end
+
+    local node = self.Definition.Nodes[nodeId]
+    if type(node) ~= "table" then
+        warn(("[DUSKY][DIALOGUE] Node '%s' does not exist."):format(nodeId))
+        self:_finish("Failed")
+        return
+    end
+
+    if type(node.Text) ~= "string" then
+        warn(("[DUSKY][DIALOGUE] Node '%s' must define Text as a string."):format(nodeId))
+        self:_finish("Failed")
+        return
+    end
+
+    if node.Speaker ~= nil and type(node.Speaker) ~= "string" then
+        warn(("[DUSKY][DIALOGUE] Node '%s' has an invalid Speaker value."):format(nodeId))
+        self:_finish("Failed")
+        return
+    end
+
+    if node.Portrait ~= nil and type(node.Portrait) ~= "string" then
+        warn(("[DUSKY][DIALOGUE] Node '%s' has an invalid Portrait value."):format(nodeId))
+        self:_finish("Failed")
+        return
+    end
+
+    if node.Next ~= nil and type(node.Next) ~= "string" then
+        warn(("[DUSKY][DIALOGUE] Node '%s' has an invalid Next value."):format(nodeId))
+        self:_finish("Failed")
+        return
+    end
+
+    local choices = node.Choices or {}
+    if type(choices) ~= "table" then
+        warn(("[DUSKY][DIALOGUE] Node '%s' Choices must be an array."):format(nodeId))
+        self:_finish("Failed")
+        return
+    end
+
+    for index, choice in ipairs(choices) do
+        if type(choice) ~= "table" or type(choice.Text) ~= "string" or type(choice.Next) ~= "string" then
+            warn(("[DUSKY][DIALOGUE] Choice %d in node '%s' must define Text and Next strings."):format(index, nodeId))
+            self:_finish("Failed")
+            return
+        end
+    end
+
+    if #choices > 0 and node.Next ~= nil then
+        warn(("[DUSKY][DIALOGUE] Node '%s' cannot define both Next and Choices."):format(nodeId))
+        self:_finish("Failed")
+        return
+    end
+
+    self.CurrentNode = nodeId
+    safeCallback(self.Options.OnNodeChanged, "OnNodeChanged", nodeId, node)
+
+    local displayNode = table.clone(node)
+    if displayNode.CharacterDelay == nil then
+        displayNode.CharacterDelay = dialogueConfig.DefaultCharacterDelay or 0.025
+    end
+
+    self.UI:ShowNode(
+        displayNode,
+        function()
+            if self.Status ~= "Playing" then
+                return
+            end
+
+            if node.Next then
+                self:_showNode(node.Next)
+            else
+                self:_finish("Completed")
+            end
+        end,
+        function(choice)
+            if self.Status ~= "Playing" then
+                return
+            end
+            self:_showNode(choice.Next)
+        end
+    )
+end
+
+function Dialogue.Play(definition: DialogueDefinition, options: PlayOptions?): Session
+    if not initialized then
+        error("DUSKY Dialogue is not initialized yet. Make sure the DUSKY client bootstrap has started.", 2)
+    end
+    if not enabled then
+        error("DUSKY Dialogue is disabled in DuskyConfig.", 2)
+    end
+    if type(definition) ~= "table" or type(definition.Nodes) ~= "table" then
+        error("Dialogue.Play expects a definition with a Nodes table.", 2)
+    end
+
+    local startNode = definition.StartNode or "Start"
+    if type(startNode) ~= "string" or type(definition.Nodes[startNode]) ~= "table" then
+        error("Dialogue definition must contain a valid StartNode (default: 'Start').", 2)
+    end
+
+    local settings = options or {}
+    if settings.OnEnd ~= nil and type(settings.OnEnd) ~= "function" then
+        error("OnEnd must be a function when provided.", 2)
+    end
+    if settings.OnNodeChanged ~= nil and type(settings.OnNodeChanged) ~= "function" then
+        error("OnNodeChanged must be a function when provided.", 2)
+    end
+
+    if activeSession then
+        activeSession:Stop("Replaced")
+    end
+
+    local currentPlayerGui = playerGui
+    if not currentPlayerGui or not currentPlayerGui.Parent then
+        error("PlayerGui is unavailable. Try starting the conversation after the player has loaded.", 2)
+    end
+
+    local ui = dialogueUI.Create(currentPlayerGui, textEngine, dialogueConfig)
+    local session = setmetatable({
+        Status = "Playing",
+        Reason = nil,
+        CurrentNode = nil,
+        Definition = definition,
+        Options = settings,
+        UI = ui,
+    }, SessionMethods)
+
+    activeSession = session
+    session:_showNode(startNode)
+    return session
+end
+
+function Dialogue.Stop(reason: string?): boolean
+    if not activeSession then
+        return false
+    end
+    return activeSession:Stop(reason or "Stopped")
+end
+
+function Dialogue.IsPlaying(): boolean
+    return activeSession ~= nil and activeSession.Status == "Playing"
+end
+
+function Dialogue.GetActiveSession(): Session?
+    return activeSession
+end
+
+function Dialogue.Start(context: any)
+    if initialized then
+        context:Log("Dialogue was already initialized.")
+        return
+    end
+
+    local Players = game:GetService("Players")
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local localPlayer = Players.LocalPlayer
+    if not localPlayer then
+        error("Dialogue must be started from a LocalScript on the client.")
+    end
+
+    local duskyFolder = ReplicatedStorage:WaitForChild("Dusky")
+    local shared = duskyFolder:WaitForChild("Shared")
+    local clientModules = duskyFolder:WaitForChild("ClientModules")
+    local frameworkConfig = require(shared:WaitForChild("DuskyConfig"))
+
+    dialogueConfig = frameworkConfig.Dialogue or {}
+    enabled = dialogueConfig.Enabled ~= false
+
+    textEngine = require(clientModules:WaitForChild("DuskyTextEngine"))
+    dialogueUI = require(clientModules:WaitForChild("DuskyDialogueUI"))
+    playerGui = localPlayer:WaitForChild("PlayerGui", 10) :: PlayerGui?
+
+    if not playerGui then
+        error("PlayerGui did not become available; Dialogue could not initialize.")
+    end
+
+    initialized = true
+    context:Log("Dialogue core and runtime UI initialized.")
+end
+
+return Dialogue
+]]></ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX00000027"><Properties><string name="Name">DuskyDialogueUI</string><ProtectedString name="Source"><![CDATA[--!strict
+-- DUSKY DIALOGUE UI
+-- Runtime-created, responsive dialogue presentation. No prebuilt assets required.
+
+local TweenService = game:GetService("TweenService")
+
+local DialogueUI = {}
+local Controller = {}
+Controller.__index = Controller
+
+local COLORS = {
+    Overlay = Color3.fromRGB(8, 8, 12),
+    Panel = Color3.fromRGB(24, 23, 31),
+    PanelBorder = Color3.fromRGB(82, 78, 98),
+    Accent = Color3.fromRGB(160, 133, 224),
+    Text = Color3.fromRGB(245, 242, 250),
+    Muted = Color3.fromRGB(181, 175, 193),
+    Choice = Color3.fromRGB(43, 40, 54),
+    ChoiceHover = Color3.fromRGB(58, 52, 75),
+}
+
+local function createObject(className: string, name: string, parent: Instance, properties: {[string]: any}?): Instance
+    local object = Instance.new(className)
+    object.Name = name
+
+    for property, value in pairs(properties or {}) do
+        (object :: any)[property] = value
+    end
+
+    object.Parent = parent
+    return object
+end
+
+local function createLabel(name: string, parent: Instance, properties: {[string]: any}): TextLabel
+    return createObject("TextLabel", name, parent, properties) :: TextLabel
+end
+
+local function createButton(name: string, parent: Instance, properties: {[string]: any}): TextButton
+    return createObject("TextButton", name, parent, properties) :: TextButton
+end
+
+function DialogueUI.Create(playerGui: PlayerGui, textEngine: any, settings: {[string]: any}?)
+    local config = settings or {}
+    local self = setmetatable({}, Controller)
+
+    self._textEngine = textEngine
+    self._allowSkip = config.AllowSkip ~= false
+    self._dimBackground = config.DimBackground ~= false
+    self._playback = nil
+    self._typing = false
+    self._destroyed = false
+    self._generation = 0
+    self._onAdvance = nil
+    self._onChoice = nil
+    self._currentChoices = {}
+    self._choiceButtons = {}
+
+    local existingGui = playerGui:FindFirstChild("DUSKYDialogue")
+    if existingGui then
+        existingGui:Destroy()
+    end
+
+    local screenGui = createObject("ScreenGui", "DUSKYDialogue", playerGui, {
+        ResetOnSpawn = false,
+        IgnoreGuiInset = true,
+        DisplayOrder = 40,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    }) :: ScreenGui
+    self.Gui = screenGui
+
+    local overlay = createObject("Frame", "Overlay", screenGui, {
+        BackgroundColor3 = COLORS.Overlay,
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Size = UDim2.fromScale(1, 1),
+        Visible = self._dimBackground,
+        ZIndex = 1,
+    }) :: Frame
+    self.Overlay = overlay
+
+    local panel = createObject("Frame", "DialoguePanel", screenGui, {
+        AnchorPoint = Vector2.new(0.5, 1),
+        Position = UDim2.new(0.5, 0, 1, -24),
+        Size = UDim2.new(0.9, 0, 0, 230),
+        BackgroundColor3 = COLORS.Panel,
+        BorderSizePixel = 0,
+        ClipsDescendants = false,
+        ZIndex = 2,
+    }) :: Frame
+    self.Panel = panel
+
+    createObject("UISizeConstraint", "ResponsiveConstraint", panel, {
+        MinSize = Vector2.new(280, 210),
+        MaxSize = Vector2.new(960, 320),
+    })
+
+    createObject("UICorner", "PanelCorner", panel, {
+        CornerRadius = UDim.new(0, 14),
+    })
+
+    createObject("UIStroke", "PanelStroke", panel, {
+        Color = COLORS.PanelBorder,
+        Thickness = 1,
+        Transparency = 0.15,
+    })
+
+    createObject("Frame", "AccentBar", panel, {
+        BackgroundColor3 = COLORS.Accent,
+        BorderSizePixel = 0,
+        Position = UDim2.fromOffset(0, 18),
+        Size = UDim2.new(0, 4, 1, -36),
+        ZIndex = 3,
+    })
+
+    local portrait = createObject("ImageLabel", "Portrait", panel, {
+        BackgroundColor3 = COLORS.Choice,
+        BackgroundTransparency = 0,
+        BorderSizePixel = 0,
+        Position = UDim2.fromOffset(24, 68),
+        Size = UDim2.fromOffset(84, 84),
+        ScaleType = Enum.ScaleType.Crop,
+        Visible = false,
+        ZIndex = 4,
+    }) :: ImageLabel
+    self.Portrait = portrait
+
+    createObject("UICorner", "PortraitCorner", portrait, {
+        CornerRadius = UDim.new(0, 10),
+    })
+
+    local speaker = createLabel("Speaker", panel, {
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(26, 20),
+        Size = UDim2.new(1, -52, 0, 24),
+        Font = Enum.Font.GothamBold,
+        Text = "DUSKY",
+        TextColor3 = COLORS.Accent,
+        TextSize = 16,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        ZIndex = 4,
+    })
+    self.Speaker = speaker
+
+    local body = createLabel("DialogueText", panel, {
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(26, 54),
+        Size = UDim2.new(1, -52, 0, 112),
+        Font = Enum.Font.Gotham,
+        Text = "",
+        TextColor3 = COLORS.Text,
+        TextSize = 17,
+        TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        RichText = true,
+        ZIndex = 4,
+    })
+    self.Body = body
+
+    local choices = createObject("ScrollingFrame", "Choices", panel, {
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Position = UDim2.fromOffset(26, 164),
+        Size = UDim2.new(1, -52, 0, 100),
+        CanvasSize = UDim2.fromOffset(0, 0),
+        ScrollBarThickness = 4,
+        ScrollBarImageColor3 = COLORS.Accent,
+        ScrollingDirection = Enum.ScrollingDirection.Y,
+        Visible = false,
+        ZIndex = 4,
+    }) :: ScrollingFrame
+    self.Choices = choices
+
+    createObject("UIListLayout", "ChoiceLayout", choices, {
+        FillDirection = Enum.FillDirection.Vertical,
+        SortOrder = Enum.SortOrder.LayoutOrder,
+        Padding = UDim.new(0, 6),
+    })
+
+    local continueButton = createButton("Continue", panel, {
+        AnchorPoint = Vector2.new(1, 1),
+        Position = UDim2.new(1, -22, 1, -14),
+        Size = UDim2.fromOffset(136, 34),
+        BackgroundColor3 = COLORS.Accent,
+        BorderSizePixel = 0,
+        Font = Enum.Font.GothamBold,
+        Text = "Skip  ›",
+        TextColor3 = Color3.fromRGB(22, 18, 30),
+        TextSize = 13,
+        AutoButtonColor = true,
+        Visible = self._allowSkip,
+        ZIndex = 5,
+    })
+    self.ContinueButton = continueButton
+
+    createObject("UICorner", "ContinueCorner", continueButton, {
+        CornerRadius = UDim.new(0, 8),
+    })
+
+    local hint = createLabel("Hint", panel, {
+        BackgroundTransparency = 1,
+        AnchorPoint = Vector2.new(0, 1),
+        Position = UDim2.new(0, 26, 1, -20),
+        Size = UDim2.new(1, -180, 0, 22),
+        Font = Enum.Font.Gotham,
+        Text = "DUSKY  •  Dialogue",
+        TextColor3 = COLORS.Muted,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 4,
+    })
+    self.Hint = hint
+
+    self._continueConnection = continueButton.Activated:Connect(function()
+        if self._destroyed then
+            return
+        end
+
+        if self._typing then
+            if self._allowSkip then
+                if self._playback then
+                    self._playback:Cancel(true)
+                end
+                self:_finishTyping(self._generation)
+            end
+            return
+        end
+
+        if self._onAdvance then
+            self._onAdvance()
+        end
+    end)
+
+    self._shown = false
+    return self
+end
+
+function Controller:_clearChoices()
+    for _, button in ipairs(self._choiceButtons) do
+        button:Destroy()
+    end
+    table.clear(self._choiceButtons)
+    self.Choices.Visible = false
+    self.Choices.CanvasPosition = Vector2.zero
+    self.Choices.CanvasSize = UDim2.fromOffset(0, 0)
+end
+
+function Controller:_showChoices(choices: {any})
+    self:_clearChoices()
+
+    for index, choice in ipairs(choices) do
+        local button = createButton("Choice_" .. tostring(index), self.Choices, {
+            Size = UDim2.new(1, -8, 0, 36),
+            BackgroundColor3 = COLORS.Choice,
+            BorderSizePixel = 0,
+            Font = Enum.Font.GothamMedium,
+            Text = tostring(choice.Text),
+            TextColor3 = COLORS.Text,
+            TextSize = 14,
+            TextWrapped = true,
+            AutoButtonColor = true,
+            LayoutOrder = index,
+            ZIndex = 5,
+        })
+
+        createObject("UICorner", "ChoiceCorner", button, {
+            CornerRadius = UDim.new(0, 7),
+        })
+
+        button.Activated:Connect(function()
+            if self._destroyed or self._typing then
+                return
+            end
+            if self._onChoice then
+                self._onChoice(choice)
+            end
+        end)
+
+        table.insert(self._choiceButtons, button)
+    end
+
+    self.Choices.CanvasSize = UDim2.fromOffset(0, #choices * 42)
+    self.Choices.Visible = #choices > 0
+end
+
+function Controller:_finishTyping(generation: number)
+    if self._destroyed or generation ~= self._generation then
+        return
+    end
+
+    self._typing = false
+    self._playback = nil
+
+    if #self._currentChoices > 0 then
+        self.ContinueButton.Visible = false
+        self:_showChoices(self._currentChoices)
+    else
+        self.Choices.Visible = false
+        self.ContinueButton.Text = "Continue  ›"
+        self.ContinueButton.Visible = true
+    end
+end
+
+function Controller:ShowNode(node: {[string]: any}, onAdvance: () -> (), onChoice: (any) -> ())
+    if self._destroyed then
+        return
+    end
+
+    self._generation += 1
+    local generation = self._generation
+
+    if self._playback then
+        self._playback:Cancel(false)
+        self._playback = nil
+    end
+
+    self._onAdvance = onAdvance
+    self._onChoice = onChoice
+    self._currentChoices = node.Choices or {}
+    self:_clearChoices()
+
+    self.Speaker.Text = node.Speaker or "Unknown"
+    self.Body.Text = ""
+    self.Portrait.Image = node.Portrait or ""
+    self.Portrait.Visible = type(node.Portrait) == "string" and node.Portrait ~= ""
+
+    local contentLeft = if self.Portrait.Visible then 124 else 26
+    self.Speaker.Position = UDim2.fromOffset(contentLeft, 20)
+    self.Speaker.Size = UDim2.new(1, -(contentLeft + 26), 0, 24)
+    self.Body.Position = UDim2.fromOffset(contentLeft, 54)
+    self.Body.Size = UDim2.new(1, -(contentLeft + 26), 0, if #self._currentChoices > 0 then 94 else 116)
+    self.Choices.Position = UDim2.fromOffset(contentLeft, 158)
+    self.Choices.Size = UDim2.new(1, -(contentLeft + 26), 0, 104)
+    self.Panel.Size = UDim2.new(0.9, 0, 0, if #self._currentChoices > 0 then 300 else 230)
+
+    self._typing = true
+    self.ContinueButton.Text = "Skip  ›"
+    self.ContinueButton.Visible = self._allowSkip
+
+    self.Panel.Visible = true
+    self.Overlay.Visible = self._dimBackground
+
+    if not self._shown then
+        self._shown = true
+        self.Panel.Position = UDim2.new(0.5, 0, 1, 20)
+        TweenService:Create(self.Panel, TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            Position = UDim2.new(0.5, 0, 1, -24),
+        }):Play()
+
+        if self._dimBackground then
+            TweenService:Create(self.Overlay, TweenInfo.new(0.2), {
+                BackgroundTransparency = 0.48,
+            }):Play()
+        end
+    end
+
+    local ok, playbackOrError = pcall(function()
+        return self._textEngine.Typewrite(self.Body, node.Text, {
+            CharacterDelay = node.CharacterDelay,
+            StartDelay = node.StartDelay or 0,
+            OnComplete = function()
+                self:_finishTyping(generation)
+            end,
+        })
+    end)
+
+    if not ok then
+        self._typing = false
+        self.ContinueButton.Visible = true
+        self.ContinueButton.Text = "Continue  ›"
+        warn("[DUSKY][DIALOGUE UI] Could not start text playback: " .. tostring(playbackOrError))
+        self.Body.Text = node.Text
+        return
+    end
+
+    self._playback = playbackOrError
+end
+
+function Controller:Destroy()
+    if self._destroyed then
+        return
+    end
+
+    self._destroyed = true
+    self._generation += 1
+
+    if self._playback then
+        self._playback:Cancel(false)
+        self._playback = nil
+    end
+
+    if self._continueConnection then
+        self._continueConnection:Disconnect()
+        self._continueConnection = nil
+    end
+
+    if self.Gui and self.Gui.Parent then
+        self.Gui:Destroy()
+    end
+end
+
+return DialogueUI
+]]></ProtectedString></Properties></Item></Item></Item><Item class="Folder" referent="RBX00000005"><Properties><string name="Name">ServerModules</string></Properties><Item class="ModuleScript" referent="RBX00000004"><Properties><string name="Name">OverheadIdentityServer</string><ProtectedString name="Source">-- DUSKY SERVER MODULE PROXY
 -- The implementation is stored in ServerScriptService.
 
 local ServerScriptService = game:GetService("ServerScriptService")
@@ -3916,6 +4600,7 @@ local Config = {
         OverheadIdentity = true,
         Footsteps = true,
         TextEngine = true,
+        Dialogue = true,
         Notifications = true,
     },
 
@@ -4079,6 +4764,14 @@ local Config = {
     -- Reusable client-side text playback.
     TextEngine = {
         DefaultCharacterDelay = 0.025,
+    },
+
+    -- Client-side dialogue flow and runtime-generated presentation.
+    Dialogue = {
+        Enabled = true,
+        DefaultCharacterDelay = 0.025,
+        AllowSkip = true,
+        DimBackground = true,
     },
 
     -- Client-side toast notifications and Studio-only preview panel.
@@ -5199,6 +5892,7 @@ local Config = {
         OverheadIdentity = true,
         Footsteps = true,
         TextEngine = true,
+        Dialogue = true,
         Notifications = true,
     },
 
@@ -5362,6 +6056,14 @@ local Config = {
     -- Reusable client-side text playback.
     TextEngine = {
         DefaultCharacterDelay = 0.025,
+    },
+
+    -- Client-side dialogue flow and runtime-generated presentation.
+    Dialogue = {
+        Enabled = true,
+        DefaultCharacterDelay = 0.025,
+        AllowSkip = true,
+        DimBackground = true,
     },
 
     -- Client-side toast notifications and Studio-only preview panel.
@@ -5903,6 +6605,13 @@ local manifest = {
         Name = "Text Engine",
         ScriptName = "DuskyTextEngine",
         ConfigKey = "TextEngine",
+        Dependencies = {},
+    },
+
+    {
+        Name = "Dialogue",
+        ScriptName = "DuskyDialogue",
+        ConfigKey = "Dialogue",
         Dependencies = {},
     },
 

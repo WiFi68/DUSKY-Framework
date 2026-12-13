@@ -82,4 +82,4 @@ The module uses Roblox's `ContentText` and `MaxVisibleGraphemes` properties and 
 
 ## Current scope
 
-This is the initial engine foundation. It provides immediate text assignment, cancellable typewriter playback, completion callbacks, and playback status. It does not yet include dialogue sequencing, branching, choice prompts, sound effects, automatic UI creation, or localization management. Those belong to later work and the Dialogue module.
+This is the initial engine foundation. It provides immediate text assignment, cancellable typewriter playback, completion callbacks, and playback status. The DUSKY Dialogue core and runtime UI use this engine for conversation text; see [DIALOGUE.md](DIALOGUE.md) for the current Dialogue API.
