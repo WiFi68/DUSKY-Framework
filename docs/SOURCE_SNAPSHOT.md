@@ -51,3 +51,10 @@ The repository MIT license covers the source code as distributed here. It does n
 ## Verification scope
 
 The export log reported 14 scripts and zero source-read failures. The owner also observed the framework bootstrapping in their Studio test session. This is not equivalent to a clean-install test in a separate place, and the repository should be treated as a work-in-progress source snapshot.
+
+
+## Repository follow-up — 2026-12-13
+
+The original Studio export described above contained 14 source-bearing scripts. A later repository change added `ReplicatedStorage/Dusky/ClientModules/DuskyTextEngine` as a new client module and registered it in the client bootstrap. The manual-import model was rebuilt to contain 15 source scripts.
+
+The Text Engine addition is a repository-authored follow-up, not part of the original Studio export. Its source has received static review but has not yet been executed in Roblox Studio. See [TEXT_ENGINE.md](TEXT_ENGINE.md) for the current alpha API.

@@ -35,7 +35,7 @@ local Config = {
     Modules = {
         OverheadIdentity = true,
         Footsteps = true,
-
+        TextEngine = true,
         Notifications = true,
     },
 
@@ -196,6 +196,11 @@ local Config = {
             },
         },
     },
+    -- Reusable client-side text playback.
+    TextEngine = {
+        DefaultCharacterDelay = 0.025,
+    },
+
     -- Client-side toast notifications and Studio-only preview panel.
     Notifications = {
         Enabled = true,

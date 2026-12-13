@@ -1,5 +1,14 @@
 # Changelog
 
+## DUSKY Text Engine foundation — 2026-12-13
+
+- Added the standalone client-side `DuskyTextEngine` module.
+- Added immediate text assignment and Unicode-grapheme-aware typewriter playback for TextLabel, TextButton, and TextBox targets.
+- Added per-target cancellation, playback status, wait support, configurable delays, and completion callbacks.
+- Registered the module in the client bootstrap and added its default delay to both configuration copies.
+- Updated the Public Alpha import model and documentation to include the new module.
+- Static source review only; Roblox Studio runtime and clean-install testing remain pending.
+
 ## Public Alpha import package — 2026-12-12
 
 - Added `dist/DUSKY-Public-Alpha.rbxmx`, a manual-import model containing the current 14 source scripts.
