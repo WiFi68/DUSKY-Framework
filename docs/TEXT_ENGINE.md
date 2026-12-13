@@ -6,9 +6,9 @@ The DUSKY Text Engine is a client-side utility module for revealing and setting 
 
 The module is installed at:
 
-\`ReplicatedStorage/Dusky/ClientModules/DuskyTextEngine\`
+`ReplicatedStorage/Dusky/ClientModules/DuskyTextEngine`
 
-The client bootstrap starts it automatically when \`DuskyConfig.Modules.TextEngine\` is enabled.
+The client bootstrap starts it automatically when `DuskyConfig.Modules.TextEngine` is enabled.
 
 ## Basic usage
 
@@ -28,19 +28,19 @@ print("Text playback:", result)
 
 ## Public API
 
-### \`TextEngine.SetText(target, text)\`
+### `TextEngine.SetText(target, text)`
 
 Sets text immediately and removes any active grapheme limit.
 
-### \`TextEngine.Typewrite(target, text, options?)\`
+### `TextEngine.Typewrite(target, text, options?)`
 
-Starts a typewriter playback and returns a playback handle. Supported targets are \`TextLabel\`, \`TextButton\`, and \`TextBox\`.
+Starts a typewriter playback and returns a playback handle. Supported targets are `TextLabel`, `TextButton`, and `TextBox`.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| \`CharacterDelay\` | number | \`DuskyConfig.TextEngine.DefaultCharacterDelay\` | Delay between visible graphemes, in seconds. Zero reveals the text immediately. |
-| \`StartDelay\` | number | \`0\` | Delay before the first grapheme is revealed. |
-| \`OnComplete\` | function | \`nil\` | Callback invoked after successful completion. It is not invoked when playback is cancelled or fails. |
+| `CharacterDelay` | number | `DuskyConfig.TextEngine.DefaultCharacterDelay` | Delay between visible graphemes, in seconds. Zero reveals the text immediately. |
+| `StartDelay` | number | `0` | Delay before the first grapheme is revealed. |
+| `OnComplete` | function | `nil` | Callback invoked after successful completion. It is not invoked when playback is cancelled or fails. |
 
 Example:
 
@@ -56,15 +56,15 @@ local playback = TextEngine.Typewrite(label, "This line is a little slower.", {
 
 ### Playback handle
 
-- \`playback.Status\`: \`Playing\`, \`Completed\`, \`Cancelled\`, or \`Failed\`.
-- \`playback:Cancel(revealText?)\`: cancels playback. Text is fully revealed by default; pass \`false\` to preserve the current visible amount.
-- \`playback:Wait()\`: yields until playback is no longer running, then returns its status.
+- `playback.Status`: `Playing`, `Completed`, `Cancelled`, or `Failed`.
+- `playback:Cancel(revealText?)`: cancels playback. Text is fully revealed by default; pass `false` to preserve the current visible amount.
+- `playback:Wait()`: yields until playback is no longer running, then returns its status.
 
 Starting another typewriter on the same target cancels the previous playback automatically.
 
-### \`TextEngine.Cancel(target, revealText?)\`
+### `TextEngine.Cancel(target, revealText?)`
 
-Cancels the target's active playback. Returns \`false\` when no playback is active. Text is fully revealed by default; pass \`false\` to preserve the current visible amount.
+Cancels the target's active playback. Returns `false` when no playback is active. Text is fully revealed by default; pass `false` to preserve the current visible amount.
 
 ## Configuration
 
@@ -78,7 +78,7 @@ TextEngine = {
 },
 ~~~
 
-The module uses Roblox's \`ContentText\` and \`MaxVisibleGraphemes\` properties and Luau's \`utf8.graphemes()\` iterator. This keeps playback aligned with displayed grapheme clusters and avoids splitting combined Unicode characters. RichText markup is handled by the target GUI object.
+The module uses Roblox's `ContentText` and `MaxVisibleGraphemes` properties and Luau's `utf8.graphemes()` iterator. This keeps playback aligned with displayed grapheme clusters and avoids splitting combined Unicode characters. RichText markup is handled by the target GUI object.
 
 ## Current scope
 

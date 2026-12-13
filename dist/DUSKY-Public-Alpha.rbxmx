@@ -3679,6 +3679,19 @@ local function assertTextTarget(target: any): TextTarget
     return target :: TextTarget
 end
 
+local function normalizeDelay(value: any, fallback: number, optionName: string): number
+    local delay = if value == nil then fallback else value
+    if typeof(delay) ~= "number"
+        or delay ~= delay
+        or delay == math.huge
+        or delay == -math.huge
+    then
+        error(optionName .. " must be a finite number.", 3)
+    end
+
+    return math.max(0, delay)
+end
+
 local function countGraphemes(value: string): number
     local count = 0
 
@@ -3740,25 +3753,12 @@ function TextEngine.Typewrite(
     local textTarget = assertTextTarget(target)
     local settings = options or {}
 
-    local characterDelay = settings.CharacterDelay
-    if characterDelay == nil then
-        characterDelay = defaultCharacterDelay
-    end
+    local characterDelay = normalizeDelay(settings.CharacterDelay, defaultCharacterDelay, "CharacterDelay")
+    local startDelay = normalizeDelay(settings.StartDelay, 0, "StartDelay")
 
-    local startDelay = settings.StartDelay or 0
-
-    if characterDelay ~= characterDelay or characterDelay == math.huge then
-        error("CharacterDelay must be a finite number.", 2)
-    end
-    if startDelay ~= startDelay or startDelay == math.huge then
-        error("StartDelay must be a finite number.", 2)
-    end
     if settings.OnComplete ~= nil and type(settings.OnComplete) ~= "function" then
         error("OnComplete must be a function when provided.", 2)
     end
-
-    characterDelay = math.max(0, characterDelay)
-    startDelay = math.max(0, startDelay)
 
     local existing = activePlaybacks[textTarget]
     if existing then
@@ -3859,6 +3859,7 @@ function TextEngine.Start(context: any)
     if typeof(configuredDelay) == "number"
         and configuredDelay == configuredDelay
         and configuredDelay ~= math.huge
+        and configuredDelay ~= -math.huge
     then
         defaultCharacterDelay = math.max(0, configuredDelay)
     end
