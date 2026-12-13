@@ -24,6 +24,7 @@ DUSKY is designed to provide reusable systems that developers can adapt to diffe
 | **Presence** | Sleepy, Spectral, typing, device, and region-related behavior. These features currently live inside Overhead Identity; they are not a separate module yet. |
 | **Dynamic Footsteps** | Client-side, animation-marker-driven 3D footsteps with surface detection and configurable sound variants. |
 | **Notifications** | Client-side toast notifications with animated presentation, typewriter text, overflow handling, queueing, cancellation, and a Studio test panel. |
+| **Text Engine** | Client-side text utilities with Unicode-aware, cancellable typewriter playback for existing GUI text objects. |
 | **Framework Core** | Separate client/server bootstraps, a module startup contract, diagnostics, and status reporting. |
 
 The framework configuration currently reports version **1.2.0** in `DuskyConfig`. This is the configuration's internal version value; it does not mean the Public Alpha is a stable release.
@@ -33,15 +34,16 @@ The framework configuration currently reports version **1.2.0** in `DuskyConfig`
 This snapshot is being shared early so developers can explore the framework, try the current systems in their own test places, and report issues.
 
 - **Ready to explore:** the systems listed above are present in the published source snapshot.
+- **New foundation:** the standalone DUSKY Text Engine is included; Dialogue will be built on top of it.
 - **Still evolving:** module APIs, configuration, and installation guidance may change. Breaking changes are possible.
 - **Not production-certified:** this source has not passed an independent clean-install test in a separate Roblox place.
-- **Manual import is available:** [`dist/DUSKY-Public-Alpha.rbxmx`](dist/DUSKY-Public-Alpha.rbxmx) packages the current 14 source scripts. It is not a one-click installer; see the [installation guide](docs/INSTALLATION.md).
+- **Manual import is available:** [`dist/DUSKY-Public-Alpha.rbxmx`](dist/DUSKY-Public-Alpha.rbxmx) packages the current 15 source scripts. It is not a one-click installer; see the [installation guide](docs/INSTALLATION.md).
 
 ### Planned modules
 
 The current roadmap includes two major systems that are not part of this snapshot:
 
-- **Dialogue**, built around a standalone DUSKY Text Engine.
+- **Dialogue**, to be built on the standalone DUSKY Text Engine now included in the source snapshot.
 - **Dynamic Time & Weather**, for environment and world-time systems.
 
 These are planned additions, not implemented features. Their absence does not prevent you from exploring the systems already published.
@@ -67,6 +69,7 @@ src/
 ├── ReplicatedStorage/
 │   ├── Dusky/
 │   │   ├── ClientModules/
+│   │   │   ├── DuskyTextEngine.lua
 │   │   │   ├── DuskyFootsteps.lua
 │   │   │   ├── DuskyNotifications.lua
 │   │   │   └── OverheadIdentityClient.lua
@@ -111,7 +114,7 @@ The model is a **manual-import package**. Insert it into Workspace, move the con
 - Footstep animations need markers named `Footstep` (or the configured marker name). An optional `Left` or `Right` parameter can identify the foot.
 - Footstep sound IDs reference Roblox assets. The repository's MIT license does **not** grant rights to third-party audio assets; verify the asset permissions before reusing them.
 - Overhead Identity uses `ModernBubbleChatConfig` for its appearance, animation, identity, presence, and server settings.
-- The public game-facing API and installation workflow are still being consolidated. Do not assume an internal module method is already a stable, framework-wide API.
+- The public game-facing API and installation workflow are still being consolidated. The Text Engine API is documented as an initial alpha interface and may change.
 
 ## Known limitations
 
@@ -121,7 +124,7 @@ The model is a **manual-import package**. Insert it into Workspace, move the con
 - The source snapshot has been exported and inspected, but it has not been independently tested as a clean installation in a separate Roblox place.
 - The `.rbxmx` package has not yet been opened and verified in Roblox Studio. No one-click installer or Rojo project file is included.
 
-For setup, see [docs/INSTALLATION.md](docs/INSTALLATION.md). For export details and preserved caveats, see [docs/SOURCE_SNAPSHOT.md](docs/SOURCE_SNAPSHOT.md).
+For setup, see [docs/INSTALLATION.md](docs/INSTALLATION.md). For the [Text Engine API](docs/TEXT_ENGINE.md), see its guide. For export details and preserved caveats, see [docs/SOURCE_SNAPSHOT.md](docs/SOURCE_SNAPSHOT.md).
 
 ## License
 

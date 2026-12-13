@@ -22,6 +22,13 @@ Diagnostics:AttachRuntimeMonitor()
 
 local manifest = {
     {
+        Name = "Text Engine",
+        ScriptName = "DuskyTextEngine",
+        ConfigKey = "TextEngine",
+        Dependencies = {},
+    },
+
+    {
         Name = "Notifications",
         ScriptName = "DuskyNotifications",
         ConfigKey = "Notifications",

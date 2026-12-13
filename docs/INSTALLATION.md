@@ -3,9 +3,9 @@
 This repository includes two ways to explore the current source:
 
 - The `src/` tree, which mirrors the source hierarchy from the exported Roblox Studio place.
-- `dist/DUSKY-Public-Alpha.rbxmx`, an XML model package containing the same 14 source scripts.
+- `dist/DUSKY-Public-Alpha.rbxmx`, an XML model package containing the same 15 source scripts.
 
-The model package is a **manual-import package**, not a one-click installer. You must place its contents into the corresponding Roblox services before enabling the bootstraps.
+The model package is a **manual-import package**, not a one-click installer. It contains 15 source scripts, including the client-side DUSKY Text Engine. You must place its contents into the corresponding Roblox services before enabling the bootstraps.
 
 ## Before you begin
 
@@ -57,7 +57,7 @@ Your final layout should match the hierarchy documented in the main [README](../
 - The private server implementation must remain under `ServerScriptService/DuskyServerPrivate`.
 - The compatibility proxy under `ReplicatedStorage/Dusky/ServerModules` is intentional and should remain in place.
 
-Open the Studio Output window and test in a separate development place before using the framework in a live experience. Review any errors and check the configuration and external audio asset permissions.
+Open the Studio Output window and test in a separate development place before using the framework in a live experience. Review any errors and check the configuration and external audio asset permissions. The Text Engine API and examples are documented in [TEXT_ENGINE.md](TEXT_ENGINE.md).
 
 ## Important alpha caveats
 
